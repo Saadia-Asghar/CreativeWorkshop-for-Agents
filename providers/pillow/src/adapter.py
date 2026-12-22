@@ -301,6 +301,12 @@ def _visible(image):
     return image.convert("RGBA").getchannel("A").point(lambda a: 255 if a else 0)
 
 
+def _visible_stat(image, rgb):
+    """Statistics of the pixels that can be seen; a fully transparent image counts them all."""
+    mask = _visible(image)
+    return ImageStat.Stat(rgb, mask if mask and mask.getbbox() else None)
+
+
 def auto_enhance(image, s):
     mode = s.get("mode", "autocontrast")
     cutoff = float(s.get("cutoff", 1))
@@ -454,7 +460,7 @@ def white_balance(image, s):
     strength = float(s.get("strength", 1.0))
 
     def _op(rgb):
-        stat = ImageStat.Stat(rgb)
+        stat = _visible_stat(image, rgb)
         if method == "white-patch":
             refs = [max(1.0, float(hi)) for _, hi in stat.extrema]
             target = max(refs)

@@ -753,6 +753,18 @@ class Adapter(unittest.TestCase):
             sheet = self.from_frames("animation.sprite.pack", frames)["sprite_sheet"]
             self.assertEqual([entry["name"] for entry in sheet["props"]["atlas"]], expected)
 
+    def test_white_balance_ignores_transparent_pixels(self):
+        for method in ("gray-world", "white-patch"):
+            pixels = set()
+            for hidden in ((0, 0, 0, 0), (255, 0, 0, 0), (255, 255, 255, 0)):
+                image = Image.new("RGBA", (40, 40), hidden)
+                image.paste((200, 150, 100, 255), (10, 10, 30, 30))
+                out = self.invoke("image.adjust.white-balance", {"method": method}, self.png("wb.png", image))
+                pixels.add(_open_copy(out["result"]["outputs"]["image"]["path"]).getpixel((20, 20)))
+            self.assertEqual(len(pixels), 1, method)
+        empty = self.png("empty.png", Image.new("RGBA", (8, 8), (9, 9, 9, 0)))
+        self.assertIn("result", self.invoke("image.adjust.white-balance", path=empty))
+
 
 if __name__ == "__main__":
     unittest.main()
