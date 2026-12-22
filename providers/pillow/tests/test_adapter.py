@@ -773,6 +773,20 @@ class Adapter(unittest.TestCase):
             red = json.load(f)["channels"]["red"]
         self.assertEqual((red["mean"], red["min"], red["max"], sum(red["histogram"])), (200, 200, 200, 400))
 
+    def test_sharpen_does_not_outline_transparent_edges(self):
+        for hidden in ((0, 0, 0, 0), (255, 255, 255, 0)):
+            for alpha in (255, 128):
+                image = Image.new("RGBA", (40, 40), hidden)
+                image.paste((200, 150, 100, alpha), (10, 10, 30, 30))
+                out = self.invoke("image.filter.sharpen", path=self.png("cutout.png", image))
+                sharp = _open_copy(out["result"]["outputs"]["image"]["path"])
+                for spot in ((10, 20), (10, 10), (20, 20)):
+                    pixel = sharp.getpixel(spot)
+                    self.assertEqual(pixel[3], alpha)
+                    for got, want in zip(pixel, (200, 150, 100)):
+                        self.assertAlmostEqual(got, want, delta=3 if alpha == 255 else 8)
+                self.assertEqual(sharp.getpixel((0, 0))[3], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

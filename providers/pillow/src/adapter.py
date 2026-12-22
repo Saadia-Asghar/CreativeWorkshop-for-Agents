@@ -488,11 +488,17 @@ def blur(image, s):
 
 
 def sharpen(image, s):
-    return image.filter(ImageFilter.UnsharpMask(
-        radius=float(s.get("radius", 2.0)),
-        percent=int(s.get("percent", 150)),
-        threshold=int(s.get("threshold", 3)),
-    ))
+    radius = float(s.get("radius", 2.0))
+    unsharp = ImageFilter.UnsharpMask(radius=radius, percent=int(s.get("percent", 150)),
+                                      threshold=int(s.get("threshold", 3)))
+    if not _has_alpha(image):
+        return image.filter(unsharp)
+    # Continue the visible colours under transparent pixels, or their hidden colour outlines every edge.
+    rgba = image.convert("RGBA")
+    nearby = rgba.convert("RGBa").filter(ImageFilter.GaussianBlur(radius)).convert("RGBA").convert("RGB")
+    result = Image.composite(rgba.convert("RGB"), nearby, _visible(rgba)).filter(unsharp)
+    result.putalpha(rgba.getchannel("A"))
+    return result
 
 
 def pixelate(image, s):
