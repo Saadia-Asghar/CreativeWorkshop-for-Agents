@@ -727,6 +727,24 @@ class Adapter(unittest.TestCase):
         self.assertEqual(self.from_frames("image.animated.assemble", frames)["image"]["props"]["frames"], 3)
         self.assertEqual(self.from_frames("animation.sprite.pack", frames)["sprite_sheet"]["props"]["frames"], 3)
 
+    def test_animations_play_at_the_requested_speed(self):
+        frames = self.frames_zip([(f"{i}.png", Image.new("RGB", (8, 8), (i * 4, 0, 255 - i * 4))) for i in range(60)])
+        for fmt, fps, total in (("gif", 12, 5000), ("gif", 24, 2500), ("gif", 30, 2000), ("gif", 60, 1200),
+                                ("webp", 24, 2500), ("webp", 60, 1000)):
+            with self.subTest(format=fmt, fps=fps):
+                image = self.from_frames("image.animated.assemble", frames, {"fps": fps, "format": fmt})["image"]
+                self.assertEqual(image["props"]["fps"], min(fps, 50) if fmt == "gif" else fps)
+                durations = []
+                with Image.open(image["path"]) as animation:
+                    for i in range(animation.n_frames):
+                        animation.seek(i)
+                        animation.load()
+                        durations.append(animation.info["duration"])
+                self.assertEqual(sum(durations), total)
+                if fmt == "gif":  # WebP joins frames that look the same
+                    self.assertEqual(len(durations), 60)
+                self.assertGreaterEqual(min(durations), 20 if fmt == "gif" else 16)
+
 
 if __name__ == "__main__":
     unittest.main()

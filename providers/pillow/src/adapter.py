@@ -962,10 +962,15 @@ def animated_assemble(zip_path, s, output_dir):
     frames = [im for _, im in _load_frames_from_zip(zip_path)]
     w, h = frames[0].size
     norm = [f if f.size == (w, h) else f.resize((w, h), Image.Resampling.LANCZOS) for f in frames]
-    dur_ms = max(16, int(round(1000.0 / fps)))
+    # GIF counts time in 10 ms steps, and players slow a 10 ms frame down to 100 ms.
+    unit = 10 if fmt == "gif" else 1
+    fps = min(fps, 50.0) if fmt == "gif" else fps
+    # Round when each frame ends, not how long it lasts, so rounding never adds up.
+    ends = [round(i * 1000.0 / fps / unit) * unit for i in range(len(norm) + 1)]
+    durations = [end - start for start, end in zip(ends, ends[1:])]
     out = os.path.join(output_dir, f"animation.{fmt}")
     if fmt == "webp":
-        norm[0].save(out, format="WEBP", save_all=True, append_images=norm[1:], duration=dur_ms, loop=loop)
+        norm[0].save(out, format="WEBP", save_all=True, append_images=norm[1:], duration=durations, loop=loop)
     else:
         options = {"optimize": True}
         if any(f.getchannel("A").getextrema()[0] < 255 for f in norm):
@@ -974,7 +979,7 @@ def animated_assemble(zip_path, s, output_dir):
         else:
             norm = [f.convert("P", palette=Image.Palette.ADAPTIVE) for f in norm]
         norm[0].save(out, format="GIF", save_all=True, append_images=norm[1:],
-                     duration=dur_ms, loop=loop, **options)
+                     duration=durations, loop=loop, **options)
     return {"path": out, "format": fmt,
             "props": {"width": w, "height": h, "frames": len(norm), "fps": fps, "format": fmt}}
 
