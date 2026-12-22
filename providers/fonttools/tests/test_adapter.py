@@ -108,6 +108,43 @@ class FontToolsTests(unittest.TestCase):
             names = {r.toUnicode() for r in font["name"].names if r.nameID in (1, 3, 4, 21, 25)}
         self.assertEqual(names, {"New", "New Bold", "New-Bold"})
 
+    def test_rename_reaches_the_names_inside_postscript_outlines(self):
+        otf = self.invoke("font.convert.outlines@1", settings={"target": "otf"})["result"]["outputs"]["font"]["path"]
+        for family, ps, full, inner in (
+                ("New", "New-Bold", "New Bold", "New"),
+                ("Zo\u00eb Sans", "ZoSans7eceb023-Bold", "Zo\u00eb Sans Bold", "Zo\u00eb Sans"),
+                ("\u062e\u0648\u0634", "Font80d781c8-Bold", "Font80d781c8-Bold", "Font80d781c8-Bold")):
+            with self.subTest(family=family):
+                renamed = self.invoke("font.edit.rename@1", otf, {"family": family, "style": "Bold"})
+                with TTFont(renamed["result"]["outputs"]["font"]["path"]) as font:
+                    cff = font["CFF "].cff
+                    self.assertEqual((cff.fontNames, cff[0].FullName, cff[0].FamilyName), ([ps], full, inner))
+                    self.assertEqual(font["name"].getDebugName(6), ps)
+                    self.assertEqual(font["name"].getDebugName(1), family)
+                    self.assertEqual(len(cff[0].CharStrings), len(font.getGlyphOrder()))
+
+    def test_postscript_names_are_valid_and_tell_fonts_apart(self):
+        named = [("\u6b22\u8fce", "Regular"), ("\u4f60\u597d", "Regular"), ("New", "\u7c97\u4f53"), ("New", "Regular"),
+                 ("\u0416-1", "\u041a\u0443\u0440\u0441\u0438\u0432"), ("\u0416" * 200, "Bold" * 40)]
+        found = set()
+        for family, style in named:
+            renamed = self.invoke("font.edit.rename@1", settings={"family": family, "style": style})
+            with TTFont(renamed["result"]["outputs"]["font"]["path"]) as font:
+                ps, unique = (font["name"].getDebugName(i) for i in (6, 3))
+            self.assertRegex(ps, r"^[A-Za-z0-9][A-Za-z0-9-]{0,62}$")
+            found.add((ps, unique))
+        self.assertEqual(len({ps for ps, _ in found}), len(named))
+        self.assertEqual(len({unique for _, unique in found}), len(named))
+
+    def test_fonts_named_in_another_script_can_change_outlines(self):
+        path = self.invoke("font.edit.rename@1", settings={"family": "\u6b22\u8fce", "style": "Regular"})
+        for target in ("otf", "ttf"):
+            path = path["result"]["outputs"]["font"]["path"]
+            path = self.invoke("font.convert.outlines@1", path, {"target": target})
+            with TTFont(path["result"]["outputs"]["font"]["path"]) as font:
+                self.assertEqual(font["name"].getDebugName(1), "\u6b22\u8fce")
+                self.assertTrue(font["name"].getDebugName(6).isascii())
+
     def test_metadata_coverage_rename_subset_and_svg(self):
         meta = self.invoke("font.inspect.metadata@1")["result"]["outputs"]["metadata"]
         self.assertGreater(meta["props"]["glyph_count"], 3)
