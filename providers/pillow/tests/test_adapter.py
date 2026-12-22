@@ -765,6 +765,14 @@ class Adapter(unittest.TestCase):
         empty = self.png("empty.png", Image.new("RGBA", (8, 8), (9, 9, 9, 0)))
         self.assertIn("result", self.invoke("image.adjust.white-balance", path=empty))
 
+    def test_histogram_ignores_transparent_pixels(self):
+        image = Image.new("RGBA", (40, 40), (0, 0, 0, 0))
+        image.paste((200, 150, 100, 255), (10, 10, 30, 30))
+        histogram = self.invoke("image.analyze.histogram", path=self.png("cutout.png", image))["result"]["outputs"]["histogram"]
+        with open(histogram["path"], encoding="utf-8") as f:
+            red = json.load(f)["channels"]["red"]
+        self.assertEqual((red["mean"], red["min"], red["max"], sum(red["histogram"])), (200, 200, 200, 400))
+
 
 if __name__ == "__main__":
     unittest.main()

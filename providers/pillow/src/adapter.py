@@ -667,8 +667,8 @@ def typeset_text_image(text_path, s, output_dir):
 
 def analyze_histogram(image, output_dir):
     rgb = image.convert("RGB")
-    stat = ImageStat.Stat(rgb)
-    raw = rgb.histogram()
+    stat = _visible_stat(image, rgb)  # colours hidden behind transparent pixels are not part of the picture
+    raw = stat.h
     channels = {}
     for idx, name in enumerate(("red", "green", "blue")):
         channels[name] = {
