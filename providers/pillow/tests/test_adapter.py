@@ -704,6 +704,29 @@ class Adapter(unittest.TestCase):
         self.assertEqual([entry["name"] for entry in result["result"]["outputs"]["sprite_sheet"]["props"]["atlas"]],
                          ["1\u00b22.png", "1\u00b210.png", "a.png"])
 
+    def frames_zip(self, frames, extra=()):
+        path = os.path.join(self.dir, "frames.zip")
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, image in frames:
+                buf = io.BytesIO()
+                image.save(buf, "PNG")
+                archive.writestr(name, buf.getvalue())
+            for name, data in extra:
+                archive.writestr(name, data)
+        return path
+
+    def from_frames(self, capability, frames, settings=None):
+        return self.call({"method": "invoke", "params": {
+            "capability": capability, "settings": settings or {},
+            "inputs": {"frames": {"path": frames}}, "output_dir": self.dir}})[0]["result"]["outputs"]
+
+    def test_zips_made_on_a_mac_hold_only_their_pictures(self):
+        pictures = [(f"walk/{i}.png", Image.new("RGB", (8, 8), (i * 80, 0, 0))) for i in range(3)]
+        hidden = [(f"__MACOSX/walk/._{i}.png", b"\0\5\x16\7" + b"\0" * 60) for i in range(3)] + [("._3.png", b"\0\5")]
+        frames = self.frames_zip(pictures, hidden)
+        self.assertEqual(self.from_frames("image.animated.assemble", frames)["image"]["props"]["frames"], 3)
+        self.assertEqual(self.from_frames("animation.sprite.pack", frames)["sprite_sheet"]["props"]["frames"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

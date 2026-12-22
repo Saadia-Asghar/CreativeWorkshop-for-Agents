@@ -925,12 +925,17 @@ def _natural_name_key(name):
     return ([int(part) if i % 2 else part for i, part in enumerate(parts)], name)
 
 
+def _is_mac_metadata(name):
+    """macOS adds a hidden "._" file beside every picture it zips; it holds Finder data, not an image."""
+    return name.startswith("__MACOSX/") or os.path.basename(name).startswith("._")
+
+
 def _load_frames_from_zip(zip_path):
     frames = []
     img_exts = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff")
     with zipfile.ZipFile(zip_path, "r") as zf:
-        names = sorted((n for n in zf.namelist() if not n.endswith("/") and n.lower().endswith(img_exts)),
-                       key=_natural_name_key)
+        names = sorted((n for n in zf.namelist() if not n.endswith("/") and n.lower().endswith(img_exts)
+                        and not _is_mac_metadata(n)), key=_natural_name_key)
         for name in names:
             with Image.open(io.BytesIO(zf.read(name))) as im:
                 im.load()
