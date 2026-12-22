@@ -745,6 +745,14 @@ class Adapter(unittest.TestCase):
                     self.assertEqual(len(durations), 60)
                 self.assertGreaterEqual(min(durations), 20 if fmt == "gif" else 16)
 
+    def test_sprites_in_different_folders_keep_different_names(self):
+        tile = Image.new("RGB", (8, 8))
+        for names, expected in ((["run/1.png", "walk/1.png"], ["run/1.png", "walk/1.png"]),
+                                (["hero/1.png", "hero/2.png"], ["1.png", "2.png"])):
+            frames = self.frames_zip([(name, tile) for name in names])
+            sheet = self.from_frames("animation.sprite.pack", frames)["sprite_sheet"]
+            self.assertEqual([entry["name"] for entry in sheet["props"]["atlas"]], expected)
+
 
 if __name__ == "__main__":
     unittest.main()

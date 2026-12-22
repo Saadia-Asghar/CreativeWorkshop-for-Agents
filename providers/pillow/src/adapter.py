@@ -939,10 +939,12 @@ def _load_frames_from_zip(zip_path):
         for name in names:
             with Image.open(io.BytesIO(zf.read(name))) as im:
                 im.load()
-                frames.append((os.path.basename(name), _to_8bit(ImageOps.exif_transpose(im)).convert("RGBA")))
+                frames.append((name, _to_8bit(ImageOps.exif_transpose(im)).convert("RGBA")))
     if not frames:
         raise ValueError("ZIP archive contains no image frames")
-    return frames
+    if len({os.path.basename(name) for name, _ in frames}) == len(frames):
+        return [(os.path.basename(name), im) for name, im in frames]
+    return frames  # walk/1.png and run/1.png: only the full path tells them apart
 
 
 def _gif_frame(frame):
