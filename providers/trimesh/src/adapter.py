@@ -4,13 +4,34 @@ import math
 import os
 import sys
 
+import numpy as np
 import trimesh
 
 PROVIDER = "trimesh"
 
 
+def _color_corners(mesh):
+    """Turn a colour per face into one per corner, the average of the faces around it. trimesh needs SciPy to do this."""
+    faces, painted = mesh.faces, mesh.visual.face_colors
+    half = len(painted)
+    if len(faces) == 2 * half and np.array_equal(faces[:half, [2, 0]], faces[half:, [0, 2]]):
+        painted = np.tile(painted, (2, 1))  # each four-sided face was cut in two along that shared edge
+    if len(painted) != len(faces):  # faces of mixed shapes: which triangle came from which is lost, so open it unpainted
+        mesh.visual = trimesh.visual.ColorVisuals(mesh)
+        return
+    corners = faces.ravel()
+    colors = np.zeros((len(mesh.vertices), 4))
+    np.add.at(colors, corners, np.repeat(painted, 3, axis=0))
+    colors /= np.maximum(np.bincount(corners, minlength=len(colors)), 1)[:, None]
+    mesh.visual = trimesh.visual.ColorVisuals(mesh, vertex_colors=np.rint(colors).astype(np.uint8))
+
+
 def _load_mesh(path):
-    loaded = trimesh.load(path, force="mesh")
+    scene = trimesh.load_scene(path)
+    for part in scene.geometry.values():
+        if isinstance(part, trimesh.Trimesh) and part.visual.kind == "face":
+            _color_corners(part)
+    loaded = scene.to_mesh()
     if isinstance(loaded, trimesh.Scene):
         geoms = list(loaded.geometry.values())
         if not geoms:

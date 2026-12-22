@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 
+import trimesh
+
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "adapter.py")
 CUBE = os.path.join(ROOT, "conformance", "fixtures", "mesh", "cube.obj")
@@ -33,6 +35,45 @@ class TrimeshTests(unittest.TestCase):
             "capability": cap, "settings": settings or {},
             "inputs": {"mesh": {"path": mesh_path, "format": fmt}}, "output_dir": out_dir,
         }})[0]
+
+    def painted(self, corners, faces):
+        path = os.path.join(self.tmp, "painted.ply")
+        with open(path, "w", encoding="ascii") as f:
+            f.write(f"ply\nformat ascii 1.0\nelement vertex {len(corners)}\nproperty float x\nproperty float y\n"
+                    f"property float z\nelement face {len(faces)}\nproperty list uchar int vertex_indices\n"
+                    "property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n"
+                    + "\n".join(corners + faces) + "\n")
+        return path
+
+    def test_meshes_with_a_colour_per_face(self):
+        path = self.painted(["0 0 0", "1 0 0", "0 1 0", "0 0 1"],
+                            [f"3 {face} 255 0 0" for face in ("0 2 1", "0 1 3", "0 3 2", "1 2 3")])
+        for fmt in ("glb", "gltf", "obj", "stl", "ply", "off", "3mf"):
+            with self.subTest(format=fmt):
+                mesh = self.invoke("3d.format.convert@1", {"format": fmt}, path)["result"]["outputs"]["mesh"]
+                self.assertEqual((mesh["props"]["faces"], mesh["props"]["watertight"]), (4, True))
+                if fmt in ("glb", "ply"):
+                    colors = trimesh.load(mesh["path"], force="mesh").visual.vertex_colors
+                    self.assertEqual({tuple(int(v) for v in c) for c in colors}, {(255, 0, 0, 255)})
+        for cap in ("3d.mesh.repair@1", "3d.mesh.transform@1"):
+            self.assertIn("result", self.invoke(cap, mesh_path=path))
+
+    def test_face_colours_blend_at_shared_corners_and_survive_cutting_quads(self):
+        # Two squares side by side, red then blue: the corners between them belong to both.
+        corners = [f"{x} {y} 0" for x in (0, 1, 2) for y in (0, 1)]
+        path = self.painted(corners, ["4 0 2 3 1 200 0 0", "4 2 4 5 3 0 0 100"])
+        mesh = self.invoke("3d.format.convert@1", {"format": "ply"}, path)["result"]["outputs"]["mesh"]
+        result = trimesh.load(mesh["path"], force="mesh", process=False)
+        seen = {}
+        for corner, color in zip(result.vertices, result.visual.vertex_colors):
+            seen.setdefault(int(corner[0]), set()).add(tuple(int(v) for v in color))
+        self.assertEqual((seen[0], seen[2]), ({(200, 0, 0, 255)}, {(0, 0, 100, 255)}))
+        self.assertEqual(seen[1], {(133, 0, 33, 255), (67, 0, 67, 255)})  # one corner touches more red triangles
+
+    def test_painted_faces_of_mixed_shapes_still_open(self):
+        path = self.painted(["0 0 0", "1 0 0", "1 1 0", "0 1 0", "2 0 0"], ["4 0 1 2 3 200 0 0", "3 1 4 2 0 0 100"])
+        self.assertEqual(self.invoke("3d.analyze.inspect@1", mesh_path=path)["result"]["outputs"]["report"]["props"]["faces"], 3)
+        self.assertIn("result", self.invoke("3d.format.convert@1", {"format": "glb"}, path))
 
     def test_repair_fills_a_missing_triangle(self):
         broken = os.path.join(self.tmp, "broken.obj")
