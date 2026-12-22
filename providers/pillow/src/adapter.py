@@ -9,6 +9,7 @@ import math
 import os
 import re
 import sys
+import unicodedata
 import zipfile
 
 import PIL
@@ -587,6 +588,23 @@ def border(image, s):
     return _round_corners(canvas, radius) if radius > 0 else canvas
 
 
+def _text_font(size, text):
+    """The built-in font, once it is known to draw the whole text: it shows a crossed box for what it lacks."""
+    font = ImageFont.load_default(size=size)
+
+    def drawn(char):
+        mask = font.getmask(char)
+        return mask.size, bytes(mask)
+
+    box = drawn("\uffff")
+    missing = "".join(c for c in dict.fromkeys(text)
+                      if unicodedata.category(c)[0] not in "CZ" and drawn(c) == box)
+    if missing:
+        raise ValueError(f"the built-in font cannot draw these characters: {missing!r}. "
+                         "Use unaccented Latin letters, digits and common punctuation")
+    return font
+
+
 def composite_text(image, s):
     text = str(s.get("text", "Sample text"))
     size = int(s.get("size", 32))
@@ -599,7 +617,7 @@ def composite_text(image, s):
     base = image.convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    font = ImageFont.load_default(size=size)
+    font = _text_font(size, text)
     bbox = draw.multiline_textbbox((0, 0), text, font=font, stroke_width=stroke_w)
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
     avail_w = max(0, base.width - tw - 2 * margin)
@@ -623,7 +641,7 @@ def watermark(image, s):
     base = image.convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    font = ImageFont.load_default(size=size)
+    font = _text_font(size, text)
     bbox = draw.textbbox((0, 0), text, font=font)
     tw, th = max(1, bbox[2] - bbox[0]), max(1, bbox[3] - bbox[1])
 
@@ -655,7 +673,7 @@ def typeset_text_image(text_path, s, output_dir):
     pad_px = int(s.get("padding", 32))
     align = s.get("align", "left")
 
-    font = ImageFont.load_default(size=size)
+    font = _text_font(size, text)
     scratch = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
     # Center and right alignment report float extents; the canvas needs ints.
     bbox = tuple(round(v) for v in scratch.multiline_textbbox((0, 0), text, font=font, align=align))

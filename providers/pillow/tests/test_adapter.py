@@ -787,6 +787,22 @@ class Adapter(unittest.TestCase):
                         self.assertAlmostEqual(got, want, delta=3 if alpha == 255 else 8)
                 self.assertEqual(sharp.getpixel((0, 0))[3], 0)
 
+    def test_text_the_font_cannot_draw_is_an_error(self):
+        path = os.path.join(self.dir, "words.txt")
+        for text, missing in (("Hello, it\u2019s 50% off!\nBye", None), ("Hi \u062e\u0648\u0634", "\u062e\u0648\u0634"),
+                              ("Caf\u00e9", "\u00e9"), ("\u6b22\u8fce", "\u6b22\u8fce")):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+            typeset = self.call({"method": "invoke", "params": {
+                "capability": "design.typeset.text-image", "settings": {},
+                "inputs": {"text": {"path": path}}, "output_dir": self.dir}})[0]
+            for reply in (typeset, self.invoke("image.composite.text", {"text": text}),
+                          self.invoke("image.composite.watermark", {"text": text})):
+                if missing is None:
+                    self.assertIn("result", reply)
+                else:
+                    self.assertIn(missing, reply["error"]["message"])
+
 
 if __name__ == "__main__":
     unittest.main()
