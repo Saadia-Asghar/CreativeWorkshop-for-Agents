@@ -495,11 +495,15 @@ def sharpen(image, s):
     if not _has_alpha(image):
         return image.filter(unsharp)
     # Continue the visible colours under transparent pixels, or their hidden colour outlines every edge.
-    rgba = image.convert("RGBA")
-    nearby = rgba.convert("RGBa").filter(ImageFilter.GaussianBlur(radius)).convert("RGBA").convert("RGB")
-    result = Image.composite(rgba.convert("RGB"), nearby, _visible(rgba)).filter(unsharp)
+    rgba, visible = image.convert("RGBA"), _visible(image)
+    rgb = rgba.convert("RGB")
+    nearby = rgba.convert("RGBa").filter(ImageFilter.GaussianBlur(radius)).convert("RGBA")
+    # Far from the artwork too little is left of its colour to read, so fade to the average.
+    average = Image.new("RGB", rgb.size, tuple(round(v) for v in _visible_stat(image, rgb).mean))
+    under = Image.composite(nearby.convert("RGB"), average, nearby.getchannel("A").point(lambda a: min(255, a * 32)))
+    result = Image.composite(Image.composite(rgb, under, visible).filter(unsharp), rgb, visible)
     result.putalpha(rgba.getchannel("A"))
-    return result
+    return result.convert("LA") if image.mode in ("L", "LA") else result
 
 
 def pixelate(image, s):
@@ -588,6 +592,21 @@ def border(image, s):
     return _round_corners(canvas, radius) if radius > 0 else canvas
 
 
+def _plain_text(text):
+    """Write tabs and other odd spaces as a space and drop invisible marks: the built-in font shows a box for them."""
+    kept = []
+    for char in text.replace("\r\n", "\n"):
+        kind = unicodedata.category(char)
+        if char == "\t" or kind == "Zs":
+            char = " "
+        elif char in "\r\v\f\x85" or kind in ("Zl", "Zp"):
+            char = "\n"
+        elif kind == "Cf" or "\ufe00" <= char <= "\ufe0f":  # the last ones only pick a style, as after an emoji
+            char = ""
+        kept.append(char)
+    return "".join(kept)
+
+
 def _text_font(size, text):
     """The built-in font, once it is known to draw the whole text: it shows a crossed box for what it lacks."""
     font = ImageFont.load_default(size=size)
@@ -597,16 +616,15 @@ def _text_font(size, text):
         return mask.size, bytes(mask)
 
     box = drawn("\uffff")
-    missing = "".join(c for c in dict.fromkeys(text)
-                      if unicodedata.category(c)[0] not in "CZ" and drawn(c) == box)
+    missing = "".join(c for c in dict.fromkeys(text) if c != "\n" and drawn(c) == box)
     if missing:
-        raise ValueError(f"the built-in font cannot draw these characters: {missing!r}. "
-                         "Use unaccented Latin letters, digits and common punctuation")
+        raise ValueError(f"the built-in font cannot draw these characters: {missing[:20]!r}. "
+                         "Use unaccented letters, digits and basic punctuation")
     return font
 
 
 def composite_text(image, s):
-    text = str(s.get("text", "Sample text"))
+    text = _plain_text(str(s.get("text", "Sample text")))
     size = int(s.get("size", 32))
     fill = _parse_color(s.get("color", "#ffffff"))
     stroke_w = int(s.get("stroke_width", 2))
@@ -631,7 +649,7 @@ def composite_text(image, s):
 
 
 def watermark(image, s):
-    text = str(s.get("text", "WATERMARK"))
+    text = _plain_text(str(s.get("text", "WATERMARK")))
     opacity = float(s.get("opacity", 0.35))
     size = int(s.get("size", 28))
     r, g, b, _ = _parse_color(s.get("color", "#ffffff"))
@@ -666,7 +684,7 @@ def watermark(image, s):
 
 def typeset_text_image(text_path, s, output_dir):
     with open(text_path, encoding="utf-8") as f:
-        text = f.read().strip() or " "
+        text = _plain_text(f.read()).strip() or " "
     size = int(s.get("size", 36))
     fg = _parse_color(s.get("color", "#111111"))
     bg = _parse_color(s.get("background", "#ffffff"))
@@ -955,19 +973,17 @@ def _natural_name_key(name):
     return ([int(part) if i % 2 else part for i, part in enumerate(parts)], name)
 
 
-def _is_mac_metadata(name):
-    """macOS adds a hidden "._" file beside every picture it zips; it holds Finder data, not an image."""
-    return name.startswith("__MACOSX/") or os.path.basename(name).startswith("._")
-
-
 def _load_frames_from_zip(zip_path):
     frames = []
     img_exts = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff")
     with zipfile.ZipFile(zip_path, "r") as zf:
-        names = sorted((n for n in zf.namelist() if not n.endswith("/") and n.lower().endswith(img_exts)
-                        and not _is_mac_metadata(n)), key=_natural_name_key)
+        names = sorted((n for n in zf.namelist() if not n.endswith("/") and n.lower().endswith(img_exts)),
+                       key=_natural_name_key)
         for name in names:
-            with Image.open(io.BytesIO(zf.read(name))) as im:
+            data = zf.read(name)
+            if data.startswith(b"\0\5\x16\7"):  # Finder data that macOS zips beside each picture, as "._1.png"
+                continue
+            with Image.open(io.BytesIO(data)) as im:
                 im.load()
                 frames.append((name, _to_8bit(ImageOps.exif_transpose(im)).convert("RGBA")))
     if not frames:

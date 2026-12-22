@@ -721,8 +721,10 @@ class Adapter(unittest.TestCase):
             "inputs": {"frames": {"path": frames}}, "output_dir": self.dir}})[0]["result"]["outputs"]
 
     def test_zips_made_on_a_mac_hold_only_their_pictures(self):
-        pictures = [(f"walk/{i}.png", Image.new("RGB", (8, 8), (i * 80, 0, 0))) for i in range(3)]
-        hidden = [(f"__MACOSX/walk/._{i}.png", b"\0\5\x16\7" + b"\0" * 60) for i in range(3)] + [("._3.png", b"\0\5")]
+        pictures = [(name, Image.new("RGB", (8, 8), (i * 80, 0, 0)))
+                    for i, name in enumerate(("walk/0.png", "walk/1.png", "walk/._real.png"))]
+        hidden = [(f"__MACOSX/walk/._{i}.png", b"\0\5\x16\7" + b"\0" * 60) for i in range(3)]
+        hidden.append(("__MACOSX\\walk\\._3.png", b"\0\5\x16\7"))
         frames = self.frames_zip(pictures, hidden)
         self.assertEqual(self.from_frames("image.animated.assemble", frames)["image"]["props"]["frames"], 3)
         self.assertEqual(self.from_frames("animation.sprite.pack", frames)["sprite_sheet"]["props"]["frames"], 3)
@@ -786,6 +788,52 @@ class Adapter(unittest.TestCase):
                     for got, want in zip(pixel, (200, 150, 100)):
                         self.assertAlmostEqual(got, want, delta=3 if alpha == 255 else 8)
                 self.assertEqual(sharp.getpixel((0, 0))[3], 0)
+
+    def test_odd_spaces_and_invisible_marks_are_not_drawn_as_boxes(self):
+        path = os.path.join(self.dir, "words.txt")
+        drawn = []
+        for text in ("a b\nc", "\ufeffa\u00a0b\r\nc", "a\tb\nc", "a\u202fb\u2028c", "a\u200d b\u00ad\n\u200bc",
+                     "a\ufe0f b\fc"):
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+            reply = self.call({"method": "invoke", "params": {
+                "capability": "design.typeset.text-image", "settings": {},
+                "inputs": {"text": {"path": path}}, "output_dir": self.dir}})[0]
+            replies = [reply, self.invoke("image.composite.text", {"text": text, "size": 12}),
+                       self.invoke("image.composite.watermark", {"text": text, "size": 12})]
+            drawn.append([_open_copy(r["result"]["outputs"]["image"]["path"]).tobytes() for r in replies[:1]]
+                         + ["result" in r for r in replies])
+        self.assertTrue(all(d == drawn[0] for d in drawn))
+
+    def test_sharpen_does_not_mix_separate_colours(self):
+        red, blue = (200, 60, 60, 255), (60, 60, 200, 255)
+        for width in (3, 30):
+            image = Image.new("RGBA", (200, 60), (0, 0, 0, 0))
+            image.paste(red, (30, 10, 30 + width, 50))
+            image.paste(blue, (120, 10, 120 + width, 50))
+            sharp = _open_copy(self.invoke("image.filter.sharpen", path=self.png("bars.png", image))
+                               ["result"]["outputs"]["image"]["path"])
+            for x, want in ((30, red), (29 + width, red), (120, blue), (119 + width, blue)):
+                for y in (10, 30, 49):
+                    for got, expected in zip(sharp.getpixel((x, y)), want):
+                        self.assertAlmostEqual(got, expected, delta=3, msg=f"width {width} at {x},{y}")
+
+    def test_sharpen_keeps_flat_shapes_hidden_colours_and_gray(self):
+        for size in (3, 20):
+            image = Image.new("RGBA", (60, 60), (200, 150, 100, 0))
+            image.paste((200, 150, 100, 255), (30, 30, 30 + size, 30 + size))
+            for radius in (0.5, 2, 20):
+                out = self.invoke("image.filter.sharpen", {"radius": radius, "threshold": 0},
+                                  self.png("small.png", image))
+                sharp = _open_copy(out["result"]["outputs"]["image"]["path"])
+                self.assertEqual(sharp.getpixel((0, 0)), (200, 150, 100, 0))
+                if size == 20 or radius < 20:  # a speck under a blur this wide leaves little colour to go by
+                    for got, want in zip(sharp.getpixel((30, 30)), (200, 150, 100, 255)):
+                        self.assertAlmostEqual(got, want, delta=6, msg=f"size {size}, radius {radius}")
+        gray = Image.new("LA", (20, 20), (0, 0))
+        gray.paste((180, 255), (5, 5, 15, 15))
+        out = self.invoke("image.filter.sharpen", path=self.png("gray.png", gray))["result"]["outputs"]["image"]
+        self.assertEqual((out["props"]["mode"], _open_copy(out["path"]).getpixel((5, 5))), ("LA", (180, 255)))
 
     def test_text_the_font_cannot_draw_is_an_error(self):
         path = os.path.join(self.dir, "words.txt")
