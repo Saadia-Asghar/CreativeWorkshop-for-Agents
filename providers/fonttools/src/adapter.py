@@ -3,6 +3,7 @@ import io
 import json
 import os
 import sys
+import zlib
 
 import fontTools
 from fontTools import subset as ft_subset
@@ -23,6 +24,27 @@ def _name(font, name_id):
         return None
     rec = table.getDebugName(name_id)
     return rec
+
+
+def _postscript_name(family, style):
+    """The name PostScript and PDF use, which must be ASCII. A checksum stands in for letters it cannot hold, so
+    two fonts named in Urdu or Chinese do not end up with the same one."""
+    def safe(text):
+        return "".join(c for c in text if c.isascii() and (c.isalnum() or c == "-"))
+
+    if family.isascii() and style.isascii():
+        return safe(f"{family}-{style}")[:63]
+    checksum = f"{zlib.crc32(f'{family}-{style}'.encode('utf-8')):08x}"
+    return f"{safe(family).strip('-')[:32] or 'Font'}{checksum}-{safe(style).strip('-')[:20] or 'Style'}"
+
+
+def _cff_text(text, fallback):
+    """CFF strings hold Latin-1 only; the name table keeps the real name in full."""
+    try:
+        text.encode("latin-1")
+    except UnicodeEncodeError:
+        return fallback
+    return text
 
 
 def convert_web(inp, s, out_dir):
@@ -92,15 +114,20 @@ def edit_rename(inp, s, out_dir):
     family = str(s.get("family", "Custom Font")).strip()
     style = str(s.get("style", "Regular")).strip()
     full = f"{family} {style}".strip() if style.lower() != "regular" else family
-    ps = "".join(c for c in f"{family}-{style}" if c.isalnum() or c == "-")[:63]
+    ps = _postscript_name(family, style)
+    unique = "".join(c for c in f"{family}-{style}" if c.isalnum() or c == "-")[:63]
     with TTFont(inp) as font:
         fmt = font.flavor or ("otf" if ("CFF " in font or "CFF2" in font) else "ttf")
         name_table = font["name"]
         # Drop other platforms and languages too, or some systems keep showing the old name.
         for nid in (1, 2, 3, 4, 6, 16, 17, 18, 21, 22, 25):
             name_table.removeNames(nameID=nid)
-        for nid, val in ((1, family), (2, style), (3, ps), (4, full), (6, ps), (16, family), (17, style)):
+        for nid, val in ((1, family), (2, style), (3, unique), (4, full), (6, ps), (16, family), (17, style)):
             name_table.setName(val, nid, 3, 1, 0x409)
+        if "CFF " in font:  # OpenType fonts with PostScript outlines hold a second copy of the names
+            cff = font["CFF "].cff
+            cff.fontNames = [ps]
+            cff[0].FullName, cff[0].FamilyName = _cff_text(full, ps), _cff_text(family, ps)
         out = os.path.join(out_dir, f"renamed.{fmt}")
         font.save(out)
     return {"font": {"path": out, "format": fmt,
@@ -213,13 +240,13 @@ def convert_outlines(inp, s, out_dir):
                 charstrings[gname] = t2.getCharString()
             family = _name(font, 1) or "Font"
             style = _name(font, 2) or "Regular"
-            ps_name = "".join(c for c in f"{family}-{style}" if c.isalnum() or c == "-")[:63] or "Font-Regular"
+            ps_name = _postscript_name(family, style) or "Font-Regular"
             for tag in ("glyf", "loca", "fpgm", "prep", "cvt ", "gasp", "hdmx", "LTSH", "VDMX", "DSIG"):
                 if tag in font:
                     del font[tag]
             fb.isTTF = False
             font.sfntVersion = "OTTO"
-            fb.setupCFF(psName=ps_name, fontInfo={"FullName": f"{family} {style}",
+            fb.setupCFF(psName=ps_name, fontInfo={"FullName": _cff_text(f"{family} {style}", ps_name),
                                                   "FontMatrix": [1 / upm, 0, 0, 1 / upm, 0, 0]},
                         charStringsDict=charstrings, privateDict={})
             fb.setupMaxp()
