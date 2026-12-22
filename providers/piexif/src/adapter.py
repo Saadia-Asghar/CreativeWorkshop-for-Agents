@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sys
+import zlib
 
 import fitz
 import mutagen
@@ -172,6 +173,39 @@ def _write_jpeg_exif(src, out, exif):
         f.writelines((data[:offset], app1, data[offset:]))
 
 
+def _png_chunks(data):
+    """The (kind, body) parts of a sound PNG, or None when it needs repair, which saving it again does."""
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    chunks, at = [], 8
+    while not chunks or chunks[-1][0] != b"IEND":
+        body = at + 8
+        end = body + int.from_bytes(data[at:at + 4], "big")
+        kind = data[at + 4:body]
+        if end + 4 > len(data) or zlib.crc32(data[at + 4:end]) != int.from_bytes(data[end:end + 4], "big"):
+            return None
+        chunks.append((kind, data[body:end]))
+        at = end + 4
+    header_first = [i for i, (kind, body) in enumerate(chunks) if kind == b"IHDR" and len(body) == 13] == [0]
+    return chunks if header_first else None
+
+
+def _write_png_text(chunks, out, tags):
+    """Add text to a PNG and copy the rest as it is: saving it again would drop the rotation, the resolution and
+    half the depth of 16-bit colour."""
+    new = PngImagePlugin.PngInfo()
+    for key, value in tags.items():
+        new.add_text(key, value)
+    replaced = {key.encode("latin-1") for key in tags}
+    kept = [(kind, body) for kind, body in chunks
+            if kind != b"caBX"  # a content signature, which any edit makes invalid
+            and not (kind in (b"tEXt", b"zTXt", b"iTXt") and body.split(b"\0", 1)[0] in replaced)]
+    with open(out, "wb") as f:
+        f.write(b"\x89PNG\r\n\x1a\n")
+        for kind, body in kept[:1] + [chunk[:2] for chunk in new.chunks] + kept[1:]:
+            f.write(len(body).to_bytes(4, "big") + kind + body + zlib.crc32(kind + body).to_bytes(4, "big"))
+
+
 def _write_metadata(src, out_dir, s):
     ext = os.path.splitext(src)[1].lower().lstrip(".") or "bin"
     out = os.path.join(out_dir, f"tagged.{ext}")
@@ -238,11 +272,17 @@ def _write_metadata(src, out_dir, s):
         with Image.open(src) as im:
             _require_single_frame(im)
             im.load()
-            pnginfo = PngImagePlugin.PngInfo()
+            with open(src, "rb") as f:
+                chunks = _png_chunks(f.read())
+            if not chunks:  # damaged, or another format under a .png name
+                text = PngImagePlugin.PngInfo()
+                for key, value in getattr(im, "text", {}).items():
+                    text.add_text(key, value)
+                saved = io.BytesIO()
+                im.save(saved, format="PNG", pnginfo=text)
+                chunks = _png_chunks(saved.getvalue())
             tags = {"Title": title, "Author": author, "Copyright": copyright_str, "Description": description}
-            for key, value in (im.text | {k: v for k, v in tags.items() if v}).items():
-                pnginfo.add_text(key, value)
-            im.save(out, format="PNG", pnginfo=pnginfo)
+            _write_png_text(chunks, out, {k: v for k, v in tags.items() if v})
             return out, "png", {"width": im.width, "height": im.height, "mode": im.mode}
 
     if ext in _AUDIO_EXTS:

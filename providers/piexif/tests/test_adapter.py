@@ -1,9 +1,12 @@
+import io
 import json
 import os
+import struct
 import sys
 import tempfile
 import unittest
 import wave
+import zlib
 
 from mutagen.flac import FLAC, Picture
 from mutagen.wave import RiffFile
@@ -90,6 +93,80 @@ class TestPiexifAdapter(unittest.TestCase):
             with Image.open(stripped) as result, Image.open(src) as original:
                 self.assertEqual(result.text, {})
                 self.assertEqual(result.convert("RGBA").tobytes(), original.convert("RGBA").tobytes())
+
+    @staticmethod
+    def chunks(path):
+        with open(path, "rb") as f:
+            data = f.read()
+        found, at = [], 8
+        while at < len(data):
+            size = int.from_bytes(data[at:at + 4], "big")
+            kind, body = data[at + 4:at + 8], data[at + 8:at + 8 + size]
+            assert zlib.crc32(kind + body) == int.from_bytes(data[at + 8 + size:at + 12 + size], "big"), kind
+            found.append((kind, body))
+            at += 12 + size
+        return found
+
+    def test_png_edits_only_change_the_text(self):
+        src = os.path.join(self.tmp.name, "deep.png")
+        exif = Image.Exif()
+        exif[ExifTags.Base.Orientation] = 6
+        text = PngImagePlugin.PngInfo()
+        text.add_text("Title", "Old", zip=True)
+        text.add_text("Software", "Camera")
+        Image.new("RGB", (2, 1)).save(src, dpi=(300, 300), exif=exif, pnginfo=text)
+        # Pillow cannot write 16-bit colour, so put such pixels in by hand.
+        pixels = zlib.compress(b"\0" + struct.pack(">6H", 1, 2, 3, 40000, 50001, 60002))
+        before = [(kind, struct.pack(">IIBBBBB", 2, 1, 16, 2, 0, 0, 0) if kind == b"IHDR" else
+                   pixels if kind == b"IDAT" else body) for kind, body in self.chunks(src)]
+        with open(src, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n")
+            for kind, body in before:
+                f.write(len(body).to_bytes(4, "big") + kind + body + zlib.crc32(kind + body).to_bytes(4, "big"))
+        tagged, _, props = adapter._write_metadata(src, self.tmp.name, {"title": "\u062e\u0648\u0634", "author": "Zo\u00eb"})
+        added = {b"tEXt", b"zTXt", b"iTXt"}
+        self.assertEqual([c for c in self.chunks(tagged) if c[0] not in added], [c for c in before if c[0] not in added])
+        with Image.open(tagged) as result:
+            self.assertEqual(result.text, {"Title": "\u062e\u0648\u0634", "Author": "Zo\u00eb", "Software": "Camera"})
+            self.assertEqual(result.getexif()[ExifTags.Base.Orientation], 6)
+            result.load()
+        self.assertEqual(props, {"width": 2, "height": 1, "mode": "RGB"})
+
+    def test_png_edits_repair_damaged_files_and_drop_broken_signatures(self):
+        src = os.path.join(self.tmp.name, "damaged.png")
+        text = PngImagePlugin.PngInfo()
+        text.add_text("Software", "Camera")
+        text.add(b"caBX", b"signed")
+        Image.new("RGB", (5, 4), (9, 8, 7)).save(src, pnginfo=text)
+        with open(src, "rb") as f:
+            whole = f.read()
+        late_header = whole[:8] + b"\0\0\0\3tEXta\0b" + zlib.crc32(b"tEXta\0b").to_bytes(4, "big") + whole[8:]
+        for name, data in (("whole", whole), ("no checksum", whole[:-4]), ("half an end", whole[:-6]), ("no end", whole[:-12]),
+                           ("cut in the pixels' checksum", whole[:-14]), ("late header", late_header),
+                           ("bytes after the end", whole + b"more")):
+            with self.subTest(name):
+                with open(src, "wb") as f:
+                    f.write(data)
+                tagged, _, _ = adapter._write_metadata(src, self.tmp.name, {"title": "T"})
+                kinds = [kind for kind, _ in self.chunks(tagged)]     # also checks every checksum
+                self.assertEqual((kinds[0], kinds[-1], kinds.count(b"IHDR")), (b"IHDR", b"IEND", 1))
+                self.assertNotIn(b"caBX", kinds)
+                with Image.open(tagged) as result:
+                    self.assertEqual((result.text["Title"], result.text["Software"]), ("T", "Camera"))
+                    self.assertEqual(result.convert("RGB").getpixel((4, 3)), (9, 8, 7))
+
+    def test_png_edits_accept_no_tags_and_misnamed_files(self):
+        src = os.path.join(self.tmp.name, "plain.png")
+        Image.new("L", (3, 2), 7).save(src)
+        tagged, _, _ = adapter._write_metadata(src, self.tmp.name, {})
+        self.assertEqual(self.chunks(tagged), self.chunks(src))
+        photo = io.BytesIO()
+        Image.new("RGB", (3, 2), (9, 9, 9)).save(photo, "JPEG")
+        with open(src, "wb") as f:
+            f.write(photo.getvalue())
+        tagged, _, _ = adapter._write_metadata(src, self.tmp.name, {"title": "T"})
+        with Image.open(tagged) as result:
+            self.assertEqual((result.format, result.size, result.text), ("PNG", (3, 2), {"Title": "T"}))
 
     def test_metadata_edits_cannot_silently_drop_frames_or_pass_through(self):
         path = os.path.join(self.tmp.name, "animated.png")
