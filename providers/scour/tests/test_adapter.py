@@ -124,7 +124,8 @@ class TestScourAdapter(unittest.TestCase):
 
     def test_recolor_leaves_other_colours_as_written(self):
         others = ("none", "currentColor", "inherit", "url(#red)", "rgba(255, 0, 0, 0.5)", "#ff000080", "#f008",
-                  "rgb(254, 0, 0)", "darkred", "rgb(var(--r))", "rgb()", "rgb(255, 0)", "rgb(a, b, c)", "#ff00", "#ff00000")
+                  "rgb(255/0/0)", "rgb(255,,0,0)", "rgb(255, 0 0)", "rgba(255, 0, 0, NaN)",
+                  "rgb(255 0 0 1)", "rgb(255 0 0 / 1 /)", "rgb(254, 0, 0)", "darkred", "rgb(var(--r))", "rgb()", "rgb(255, 0)", "rgb(a, b, c)", "#ff00", "#ff00000")
         for other in others:
             with self.subTest(other=other):
                 count, svg = self.recolor(f'<path fill="{other}"/>', {"from_color": "#ff0000", "to_color": "#0000ff"})

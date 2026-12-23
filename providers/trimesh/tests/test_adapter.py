@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -74,6 +75,37 @@ class TrimeshTests(unittest.TestCase):
         path = self.painted(["0 0 0", "1 0 0", "1 1 0", "0 1 0", "2 0 0"], ["4 0 1 2 3 200 0 0", "3 1 4 2 0 0 100"])
         self.assertEqual(self.invoke("3d.analyze.inspect@1", mesh_path=path)["result"]["outputs"]["report"]["props"]["faces"], 3)
         self.assertIn("result", self.invoke("3d.format.convert@1", {"format": "glb"}, path))
+
+    def test_mixed_faces_keep_their_source_colours_after_triangulation(self):
+        # Separate shapes make lost colour and a triangle assigned to the wrong face observable.
+        corners = ["0 0 0", "1 0 0", "1 1 0", "0 1 0",
+                   "2 0 0", "3 0 0", "3 1 0",
+                   "4 0 0", "5 0 0", "5.5 0.5 0", "5 1 0", "4 1 0"]
+        polygons = ["4 0 1 2 3 200 0 0", "3 4 5 6 0 0 100", "5 7 8 9 10 11 0 150 0"]
+        expected = [(200, 0, 0, 255), (0, 0, 100, 255), (0, 150, 0, 255)]
+        for fmt in ("ply", "glb"):
+            for faces in (polygons, list(reversed(polygons))):
+                with self.subTest(fmt=fmt, order=faces):
+                    path = self.painted(corners, faces)
+                    mesh = self.invoke("3d.format.convert@1", {"format": fmt}, path)["result"]["outputs"]["mesh"]
+                    result = trimesh.load(mesh["path"], force="mesh", process=False)
+                    self.assertEqual(len(result.faces), 6)
+                    self.assertEqual(result.visual.kind, "vertex")
+                    for vertex, color in zip(result.vertices, result.visual.vertex_colors):
+                        self.assertEqual(tuple(color), expected[int(vertex[0] // 2)])
+
+    def test_binary_quad_with_colour_and_singular_index_name(self):
+        path = os.path.join(self.tmp, "binary.ply")
+        with open(path, "wb") as out:
+            out.write(b"ply\nformat binary_little_endian 1.0\nelement vertex 4\nproperty float x\n"
+                      b"property float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_index\n"
+                      b"property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n")
+            out.write(struct.pack("<12f", 0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0))
+            out.write(struct.pack("<B4i3B", 4, 0, 1, 2, 3, 190, 21, 110))
+        mesh = self.invoke("3d.format.convert@1", {"format": "ply"}, path)["result"]["outputs"]["mesh"]
+        result = trimesh.load(mesh["path"], force="mesh", process=False)
+        self.assertEqual(len(result.faces), 2)
+        self.assertEqual({tuple(c) for c in result.visual.vertex_colors}, {(190, 21, 110, 255)})
 
     def test_repair_fills_a_missing_triangle(self):
         broken = os.path.join(self.tmp, "broken.obj")

@@ -19,7 +19,10 @@ _NUM_RE = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
 
 def _channel(text, full):
     """One number of an rgb() colour, as a share of its full value from 0 to 1."""
-    share = float(text[:-1]) / 100 if text.endswith("%") else float(text) / full
+    number = text.removesuffix("%")
+    if not _NUM_RE.fullmatch(number) or not math.isfinite(float(number)):
+        raise ValueError("invalid colour channel")
+    share = float(number) / (100 if text.endswith("%") else full)
     return max(0.0, min(1.0, share))
 
 
@@ -39,7 +42,15 @@ def _norm_hex(val):
         return "#" + h[:6] if h[6:] in ("", "ff") else s
     rgb = re.fullmatch(r"rgba?\(([^()]*)\)", solid)
     if rgb:
-        parts = [part for part in re.split(r"[\s,/]+", rgb[1]) if part]
+        if "," in rgb[1]:
+            parts = [part.strip() for part in rgb[1].split(",")]
+        else:
+            channels, slash, alpha = rgb[1].partition("/")
+            parts = channels.split()
+            if len(parts) != 3:
+                return s
+            if slash:
+                parts.append(alpha.strip())
         try:
             if len(parts) == 3 or (len(parts) == 4 and _channel(parts[3], 1) == 1):
                 return "#" + "".join(f"{math.floor(_channel(part, 255) * 255 + 0.5):02x}" for part in parts[:3])
