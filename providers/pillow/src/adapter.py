@@ -303,9 +303,11 @@ def _visible(image):
 
 
 def _visible_stat(image, rgb):
-    """Statistics of the pixels that can be seen; a fully transparent image counts them all."""
+    """Statistics for visible pixels, or None if there are no samples."""
     mask = _visible(image)
-    return ImageStat.Stat(rgb, mask if mask and mask.getbbox() else None)
+    if mask is not None and mask.getbbox() is None:
+        return None
+    return ImageStat.Stat(rgb, mask)
 
 
 def auto_enhance(image, s):
@@ -462,6 +464,8 @@ def white_balance(image, s):
 
     def _op(rgb):
         stat = _visible_stat(image, rgb)
+        if stat is None:
+            return rgb
         if method == "white-patch":
             refs = [max(1.0, float(hi)) for _, hi in stat.extrema]
             target = max(refs)
@@ -497,9 +501,11 @@ def sharpen(image, s):
     # Continue the visible colours under transparent pixels, or their hidden colour outlines every edge.
     rgba, visible = image.convert("RGBA"), _visible(image)
     rgb = rgba.convert("RGB")
+    if visible.getbbox() is None:
+        return image.copy()
     nearby = rgba.convert("RGBa").filter(ImageFilter.GaussianBlur(radius)).convert("RGBA")
     # Far from the artwork too little is left of its colour to read, so fade to the average.
-    average = Image.new("RGB", rgb.size, tuple(round(v) for v in _visible_stat(image, rgb).mean))
+    average = Image.new("RGB", rgb.size, tuple(round(v) for v in ImageStat.Stat(rgb, visible).mean))
     under = Image.composite(nearby.convert("RGB"), average, nearby.getchannel("A").point(lambda a: min(255, a * 32)))
     result = Image.composite(Image.composite(rgb, under, visible).filter(unsharp), rgb, visible)
     result.putalpha(rgba.getchannel("A"))
@@ -710,6 +716,8 @@ def typeset_text_image(text_path, s, output_dir):
 def analyze_histogram(image, output_dir):
     rgb = image.convert("RGB")
     stat = _visible_stat(image, rgb)  # colours hidden behind transparent pixels are not part of the picture
+    if stat is None:
+        raise ValueError("the image is fully transparent, so it has no colours to measure")
     raw = stat.h
     channels = {}
     for idx, name in enumerate(("red", "green", "blue")):
@@ -1012,6 +1020,7 @@ def animated_assemble(zip_path, s, output_dir):
     norm = [f if f.size == (w, h) else f.resize((w, h), Image.Resampling.LANCZOS) for f in frames]
     # GIF counts time in 10 ms steps, and players slow a 10 ms frame down to 100 ms.
     unit = 10 if fmt == "gif" else 1
+    requested = fps
     fps = min(fps, 50.0) if fmt == "gif" else fps
     # Round when each frame ends, not how long it lasts, so rounding never adds up.
     ends = [round(i * 1000.0 / fps / unit) * unit for i in range(len(norm) + 1)]
@@ -1028,8 +1037,11 @@ def animated_assemble(zip_path, s, output_dir):
             norm = [f.convert("P", palette=Image.Palette.ADAPTIVE) for f in norm]
         norm[0].save(out, format="GIF", save_all=True, append_images=norm[1:],
                      duration=durations, loop=loop, **options)
-    return {"path": out, "format": fmt,
-            "props": {"width": w, "height": h, "frames": len(norm), "fps": fps, "format": fmt}}
+    props = {"width": w, "height": h, "frames": len(norm), "fps": fps, "format": fmt}
+    if fps != requested:
+        props["requested_fps"] = requested
+        props["warnings"] = [f"GIF kept all frames at 50 fps. Use WebP for {requested:g} fps at the original duration."]
+    return {"path": out, "format": fmt, "props": props}
 
 
 def sprite_pack(zip_path, s, output_dir):

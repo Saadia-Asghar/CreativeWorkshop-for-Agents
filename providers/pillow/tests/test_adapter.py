@@ -736,6 +736,9 @@ class Adapter(unittest.TestCase):
             with self.subTest(format=fmt, fps=fps):
                 image = self.from_frames("image.animated.assemble", frames, {"fps": fps, "format": fmt})["image"]
                 self.assertEqual(image["props"]["fps"], min(fps, 50) if fmt == "gif" else fps)
+                if fmt == "gif" and fps > 50:
+                    self.assertEqual(image["props"]["requested_fps"], fps)
+                    self.assertIn("WebP", image["props"]["warnings"][0])
                 durations = []
                 with Image.open(image["path"]) as animation:
                     for i in range(animation.n_frames):
@@ -774,6 +777,15 @@ class Adapter(unittest.TestCase):
         with open(histogram["path"], encoding="utf-8") as f:
             red = json.load(f)["channels"]["red"]
         self.assertEqual((red["mean"], red["min"], red["max"], sum(red["histogram"])), (200, 200, 200, 400))
+
+    def test_empty_cutout_has_no_colours_to_measure(self):
+        clear = Image.new("RGBA", (8, 8), (253, 1, 2, 0))
+        path = self.png("clear.png", clear)
+        res = self.invoke("image.analyze.histogram", path=path)
+        self.assertIn("fully transparent", res.get("error", {}).get("message", ""))
+        for cap in ("image.adjust.white-balance", "image.filter.sharpen"):
+            out = self.invoke(cap, path=path)["result"]["outputs"]["image"]
+            self.assertEqual(_open_copy(out["path"]).tobytes(), clear.tobytes())
 
     def test_sharpen_does_not_outline_transparent_edges(self):
         for hidden in ((0, 0, 0, 0), (255, 255, 255, 0)):
