@@ -137,6 +137,32 @@ class HarfBuzzTests(unittest.TestCase):
             with self.subTest(settings=settings):
                 self.assertIn(message, response["error"]["message"])
 
+    def test_shaping_detects_the_direction_unless_it_is_given(self):
+        def shaped(text, **settings):
+            replies = self.call(*({"method": "invoke", "params": {
+                "capability": capability, "settings": {"text": text, **settings},
+                "inputs": {"font": {"path": FONT}}, "output_dir": self.tmp}}
+                for capability in ("font.shape.text@1", "font.shape.measure@1")))
+            data = []
+            for reply in replies:
+                with open(next(iter(reply["result"]["outputs"].values()))["path"], encoding="utf-8") as f:
+                    data.append(json.load(f))
+            self.assertEqual((data[0]["direction"], data[0]["width"]), (data[1]["direction"], data[1]["width"]))
+            return data[0]["direction"], [glyph["cluster"] for glyph in data[0]["glyphs"]]
+
+        for text, direction in (("Hello", "ltr"), ("123", "ltr"), ("", "ltr"), (" - ", "ltr"), ("\u06f1\u06f2\u06f3", "ltr"),
+                                ("\u0661\u0662", "ltr"), ("\u6b22\u8fce", "ltr"), ("\u0633\u0644\u0627\u0645", "rtl"),
+                                ("\u05e9\u05dc\u05d5\u05dd", "rtl"), ("(\u0633\u0644\u0627\u0645!)", "rtl"),
+                                ("\u0633\u0644\u0627\u0645 2026", "ltr"), ("\u0633\u0644\u0627\u0645 Hi", "ltr")):
+            with self.subTest(text=text):
+                self.assertEqual(shaped(text)[0], direction)
+                self.assertEqual(shaped(text), shaped(text, direction=direction))
+                self.assertEqual(shaped(text), shaped(text, direction="auto"))
+                order = shaped(text)[1]
+                self.assertEqual(order, sorted(order, reverse=direction == "rtl"))
+        self.assertEqual(shaped("\u0633\u0644", direction="ltr"), ("ltr", [0, 1]))
+        self.assertEqual(shaped("Hi", direction="rtl"), ("rtl", [1, 0]))
+
 
 if __name__ == "__main__":
     unittest.main()

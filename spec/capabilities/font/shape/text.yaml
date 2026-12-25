@@ -8,5 +8,5 @@ outputs:
 settings:
   text:      { type: string, default: "Hello", description: "text string to shape" }
   font_size: { type: number, minimum: 1, maximum: 1000, default: 32, description: "font size in points/pixels" }
-  direction: { type: string, enum: [ltr, rtl], default: ltr, description: "text layout direction" }
+  direction: { type: string, enum: [auto, ltr, rtl], default: auto, description: "right to left for text in scripts such as Urdu, Arabic and Hebrew, or force one; text that mixes both directions is laid out left to right" }
 deterministic: true
