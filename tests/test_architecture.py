@@ -2,7 +2,9 @@
 
     .venv/bin/python -m unittest discover -s tests -v
 """
+import base64
 import contextlib
+import hashlib
 import io
 import os
 import shutil
@@ -691,6 +693,104 @@ class Cache(unittest.TestCase):
             self.assertEqual((plan["input"], plan["output"]), (kind, kind))
             step = plan["steps"][0]
             self.assertEqual((step["in_type"], step["out_type"]), (kind, kind))
+
+    def test_pictures_next_to_an_svg_travel_with_it(self):
+        with open(FIXTURE, "rb") as f:
+            png = f.read()
+        open_file = open
+        embedded = "data:image/png;base64," + base64.b64encode(png).decode()
+        with tempfile.TemporaryDirectory() as outer:
+            folder = os.path.join(outer, "art")
+            os.makedirs(os.path.join(folder, "sub"))
+            for name in ("photo.png", "a b.png", "50% & \u062a.PNG", "sub/photo.png", "../outside.png", "notes.txt", "wrong.jpg"):
+                with open(os.path.join(folder, name), "wb") as f:
+                    f.write(png)
+            for name, size in (("large.png", 7_000_001), ("half.png", 6_000_000)):
+                with open(os.path.join(folder, name), "wb") as f:
+                    f.write(png.ljust(size, b"0"))
+            with open(os.path.join(folder, "junk.png"), "wb") as f:
+                f.write(b"not a picture")
+            s = system_with(state_dir=os.path.join(outer, "state"))
+            svg = os.path.join(folder, "card.svg")
+
+            def stored(body):
+                text = (f'<?xml version="1.0"?>\r\n<!DOCTYPE svg [<!ENTITY pic "<image href=\'photo.png\'/>"><!ENTITY f "photo.png">]>'
+                        f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:svg="http://www.w3.org/2000/svg" '
+                        f'xmlns:xlink="http://www.w3.org/1999/xlink">{body}</svg>\n')
+                with open(svg, "w", encoding="utf-8", newline="") as f:
+                    f.write(text)
+                with mock.patch.object(s["executor"], "lookup", return_value=None) as lookup:
+                    s["pipeline"].plan("vector.render.raster", [svg])
+                with open(next(iter(lookup.call_args.args[1].values()))["path"], encoding="utf-8", newline="") as f:
+                    return text, f.read()
+
+            for link in ("photo.png", "./photo.png", "a b.png", "a%20b.png", "photo.png?v=1#x", "50% &amp; \u062a.PNG", "sub/photo.png",
+                         "sub/../photo.png", ".\\photo.png", "wrong.jpg", "&f;"):
+                for tag in ('<image x="1" href="{}" width="9"/>', "<image xlink:href = '{}'></image>", '<image a="\u00a0href=\'photo.png\' " href="{}"/>', '<svg:image a=">" href="{}"/>',
+                            '<filter><feImage href="{}"/></filter>'):
+                    with self.subTest(link=link, tag=tag):
+                        text, found = stored(tag.format(link))
+                        self.assertIn(embedded, found)
+                        before, _, after = tag.partition("{}")
+                        self.assertEqual(found, text.replace(tag.format(link), before + embedded + after))
+            for body in ('<image href="gone.png"/>', '<image href="../outside.png"/>', '<image href="notes.txt"/>', '<image href=""/>',
+                         f'<image href="{folder}/photo.png"/>', '<image href="https://example.com/photo.png"/>', '<image href="#photo.png"/>',
+                         '<image href="data:image/png;base64,AAAA"/>', '<a href="photo.png"/>', '<use href="photo.png"/>',
+                         '<!-- <image href="photo.png"/> -->', '<style><![CDATA[ <image href="photo.png"/> ]]></style>', '<image href="sub"/>',
+                         '<!-- <image href="photo.png"/>' * 9, '<image href="photo.png"', '&pic;', '<?x <image href="photo.png"/> ?>',
+                         '<image a=" href=\'photo.png\' " href="gone.png"/>', '<image href="junk.png"/>', '<image href="large.png"/>',
+                         '<image href="%2Fphoto.png"/>', '<image href="%00.png"/>', '<imagery href="photo.png"/>', '<image data-href="photo.png"/>', "<path/>"):
+                with self.subTest(body=body):
+                    text, found = stored(body)
+                    self.assertEqual(found, text)
+
+            for use in ("half.png", "half.png?{}"):
+                _, found = stored("".join(f'<image href="{use.format(i)}"/>' for i in range(9)))
+                self.assertEqual((found.count("base64,"), found.count("half.png")), (6, 3))
+            for text in ('<!DOCTYPE svg [<!ATTLIST image href CDATA "photo.png">]><svg><image/></svg>'.encode(),
+                         '<svg><title>\u7268\u6665</title><image href="photo.png"/></svg>'.encode("utf-16")):
+                with open(svg, "wb") as f:
+                    f.write(text)
+                with mock.patch.object(s["executor"], "lookup", return_value=None) as lookup:
+                    s["pipeline"].plan("vector.render.raster", [svg])
+                with open(next(iter(lookup.call_args.args[1].values()))["path"], "rb") as f:
+                    self.assertEqual(f.read(), text)
+            with mock.patch("builtins.open", side_effect=lambda name, *a, **k: (_ for _ in ()).throw(PermissionError(name))
+                            if str(name).endswith("photo.png") else open_file(name, *a, **k)):
+                text, found = stored('<image href="photo.png"/>')
+            self.assertEqual(found, text)
+            text = '<?xml version="1.0" encoding="ISO-8859-1"?><svg><text>\u00e9</text><image href="photo.png"/></svg>'
+            with open(svg, "w", encoding="latin-1") as f:
+                f.write(text)
+            with mock.patch.object(s["executor"], "lookup", return_value=None) as lookup:
+                s["pipeline"].plan("vector.render.raster", [svg])
+            with open(next(iter(lookup.call_args.args[1].values()))["path"], encoding="latin-1") as f:
+                self.assertEqual(f.read(), text.replace("photo.png", embedded))
+
+    def test_only_svg_tools_get_the_pictures_and_edits_are_noticed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            shutil.copy(FIXTURE, os.path.join(folder, "photo.png"))
+            svg = os.path.join(folder, "card.svg")
+            with open(svg, "w", encoding="utf-8") as f:
+                f.write('<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><image href="photo.png" width="9" height="9"/></svg>')
+            s = system_with(state_dir=folder)
+
+            def key(target):
+                with mock.patch.object(s["executor"], "lookup", wraps=s["executor"].lookup) as lookup:
+                    s["pipeline"].plan(target, [svg])
+                return next(iter(lookup.call_args.args[1].values()))["hash"]
+
+            with open(svg, "rb") as f:
+                original = "sha256:" + hashlib.sha256(f.read()).hexdigest()
+            self.assertEqual(key("media.hash.checksum"), original)
+            before = key("vector.render.raster")
+            self.assertNotEqual(before, original)
+            self.assertEqual(key("vector.render.raster"), before)
+            with open(os.path.join(folder, "photo.png"), "ab") as f:
+                f.write(b"edited")
+            self.assertNotEqual(key("vector.render.raster"), before)
+            self.assertEqual(key("media.hash.checksum"), original)
+            self.assertEqual(os.listdir(s["store"].work), [])
 
     def test_signing_credentials_stay_out_of_the_store(self):
         with tempfile.TemporaryDirectory() as folder:

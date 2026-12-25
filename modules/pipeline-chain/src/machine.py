@@ -6,8 +6,13 @@ A chain (steps as a list) feeds each output to the next step. A graph (steps as 
 steps and wires them, so one file can become several. Both compile to the same flat list of steps,
 and every step carries its `wires`: which port reads the input, an earlier step, or a file.
 """
+import base64
 import math
 import os
+import re
+import shutil
+from urllib.parse import unquote
+from xml.parsers import expat
 
 import yaml
 
@@ -277,8 +282,22 @@ class Pipeline:
             if wanted != "Any" and kind != wanted:
                 raise _error("wire.type-mismatch", f"{path} is {kind or 'an unknown type'}, but "
                              f"{recipe['name']} takes {wanted}", "pass a file of the right type")
-            refs.append(self.store.put(path, kind or "Any"))
+            refs.append(self._put_whole(path) if wanted == "Vector" else self.store.put(path, kind or "Any"))
         return refs
+
+    def _put_whole(self, path):
+        """Store an SVG together with the pictures saved next to it: links lead nowhere from inside the store."""
+        whole = _embed_pictures(path)
+        if whole is None:
+            return self.store.put(path, "Vector")
+        workspace = self.store.workspace()
+        try:
+            copy = os.path.join(workspace, "whole.svg")
+            with open(copy, "wb") as f:
+                f.write(whole)
+            return self.store.put(copy, "Vector")
+        finally:
+            shutil.rmtree(workspace, ignore_errors=True)
 
     def _suggest(self, name):
         for media_type in ("Image",):
@@ -286,6 +305,97 @@ class Pipeline:
             if block_id:
                 return block_id, [block_id]
         return None, candidates
+
+
+PICTURE_FILES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")
+# As text this comes close to the 10 million characters that common XML parsers accept in one value.
+PICTURE_BYTES = 7_000_000
+# Every use of a picture counts, because each one becomes a copy.
+ALL_PICTURE_BYTES = 40_000_000
+ATTRIBUTE = re.compile(rb"""\s+([^\s=/>]+)\s*=\s*("[^"]*"|'[^']*')""")
+
+
+def _embed_pictures(path):
+    """The SVG with the pictures it links to inside it, or None when there is nothing to embed."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if b"href" not in data or b"\0" in data:      # a zero byte means UTF-16, where nothing below holds
+        return None
+    folder, known, links = os.path.realpath(os.path.dirname(os.path.abspath(path))), {}, []
+
+    def start(tag, attributes):
+        at = parser.CurrentByteIndex
+        # A tag that comes from an entity has no place of its own in the file.
+        if tag.rpartition(":")[2] in ("image", "feImage") and data[at:at + 1] == b"<":
+            links.extend((at, name, attributes[name]) for name in ("href", "xlink:href") if name in attributes)
+
+    parser = expat.ParserCreate()
+    parser.specified_attributes = True      # leave out what only the DOCTYPE says
+    parser.StartElementHandler = start
+    try:
+        parser.Parse(data, True)
+    except (expat.ExpatError, ValueError, LookupError):     # not an SVG that a tool can read either
+        return None
+    changes, room = [], ALL_PICTURE_BYTES
+    for at, name, link in links:
+        picture = _linked_picture(folder, link)
+        if picture and picture not in known:
+            known[picture] = _read_picture(picture, min(PICTURE_BYTES, room))
+        span = _value_span(data, at, name.encode())
+        if picture and span and known[picture] and len(known[picture][1]) <= room:
+            room -= len(known[picture][1])
+            changes.append((*span, known[picture]))
+    if not changes:
+        return None
+    parts, done = [], 0
+    for first, last, (kind, body) in sorted(changes, key=lambda change: change[0]):
+        parts += [data[done:first], f"data:{kind};base64,".encode(), base64.b64encode(body)]
+        done = last
+    return b"".join([*parts, data[done:]])
+
+
+def _value_span(data, at, name):
+    """Where the value of an attribute starts and ends, inside its quotes, for the tag that starts at `at`."""
+    at = re.compile(rb"<[^\s/>]+").match(data, at).end()
+    while attribute := ATTRIBUTE.match(data, at):
+        if attribute[1] == name:
+            return attribute.start(2) + 1, attribute.end(2) - 1
+        at = attribute.end()
+    return None
+
+
+def _linked_picture(folder, link):
+    """The picture file a relative link leads to, in the SVG's own folder or below it."""
+    name = unquote(re.split("[?#]", link.strip())[0].replace("\\", "/"))
+    if not name or re.match("[A-Za-z][A-Za-z0-9+.-]*:|/", link.strip().replace("\\", "/")) or name.startswith("/"):
+        return None
+    try:
+        picture = os.path.realpath(os.path.join(folder, name))
+        inside = os.path.commonpath([folder, picture]) == folder and os.path.isfile(picture)
+    except (OSError, ValueError):       # not a possible name, or on another drive
+        return None
+    return picture if inside and os.path.splitext(picture)[1].lower() in PICTURE_FILES else None
+
+
+def _read_picture(path, limit):
+    """The type and content of a picture, or None when it is too large, not readable or not a picture."""
+    try:
+        with open(path, "rb") as f:
+            body = f.read(limit + 1)
+    except OSError:
+        return None
+    kind = _picture_type(path, body)
+    return (kind, body) if kind and len(body) <= limit else None
+
+
+def _picture_type(path, body):
+    """The type a picture really has. Files are often saved under another type's ending."""
+    for start, kind in ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg"), (b"GIF8", "image/gif")):
+        if body.startswith(start):
+            return kind
+    if body[:4] == b"RIFF" and body[8:12] == b"WEBP":
+        return "image/webp"
+    return "image/svg+xml" if path.lower().endswith(".svg") else None
 
 
 def _title(path):
