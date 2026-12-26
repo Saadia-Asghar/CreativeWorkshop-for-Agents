@@ -11,7 +11,7 @@ Both utilities lay text out left to right unless they are told otherwise, also w
 
 ## Proposal
 
-Give `direction` in both contracts a third value, `auto`, and make it the default:
+Add `auto` as an optional direction in both `@1` contracts. Keep their `ltr` default. Make `auto` the default in `@2` of both contracts when the two versions can coexist. The new default is shown below.
 
 ```yaml
 direction: { type: string, enum: [auto, ltr, rtl], default: auto, description: "..." }
@@ -22,20 +22,20 @@ direction: { type: string, enum: [auto, ltr, rtl], default: auto, description: "
 ## Compatibility
 
 - `ltr` and `rtl` work as before.
-- Without a direction, only text made of right-to-left letters, with spaces and punctuation, gives a new result.
+- In `@2`, without a direction, only text made of right-to-left letters, with spaces and punctuation, gives a new result.
 - Text that mixes both directions, such as سلام 2026, keeps today's result. Laying it out properly means splitting it into runs, which this proposal leaves out.
-- No recipe in this repository uses either utility. The change is meant to stay within `@1`, because the old result for this text was wrong. If maintainers see the new default as breaking, it needs `@2`.
+- No recipe in this repository uses either utility. Existing callers pinned to `@1` must retain their layout and measured width unless they opt into `auto`.
 
 ## Alternatives
 
-- **Add `auto` but keep `ltr` as the default.** Nothing changes for existing calls, but people who don't know the setting still get wrong results.
+- **Keep `ltr` as the default in both versions.** Nothing changes for existing calls, but people who don't know the setting still get wrong results.
 - **Refuse right-to-left text without a direction.** This avoids wrong results but stops runs that finish today.
 - **Split mixed text into runs.** This is the complete solution. It needs a bidirectional text library and changes what one list of glyphs means.
 
 ## Acceptance checks
 
-- Urdu, Arabic and Hebrew words give the same result without a direction as with `rtl`.
+- With `@1`, omitting direction gives the same glyphs and width as explicit `ltr` for every script.
+- With `@2`, Urdu, Arabic and Hebrew words give the same result without a direction as with `rtl`.
 - Latin, Chinese, digits (Latin, Arabic and Persian), empty text and mixed text give the same result without a direction as with `ltr`.
+- Explicit `auto` in either version gives the same result as the `@2` default.
 - Both utilities report the same direction and width for the same text.
-
-A working version with these tests is on the branch [`feat/detect-text-direction`](https://github.com/Saadia-Asghar/CreativeWorkshop-for-Agents/tree/feat/detect-text-direction).
