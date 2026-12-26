@@ -17,7 +17,9 @@ When a run takes a `Vector`, the pipeline embeds the pictures that the SVG links
 - It embeds only PNG, JPEG, GIF, WebP and SVG files, reached by a relative link, in the SVG's own folder or below it. Web addresses, absolute paths and links that lead out of the folder, also through a symlink, stay as they are.
 - Links are read much as a browser reads them: `photo%201.png` finds `photo 1.png` and `photo.png?v=2` finds `photo.png`.
 - A picture over 7 MB stays a link, because as text a larger one soon passes the 10 million characters that the XML parser behind `vector.convert.pdf` accepts in one value. All embedded copies together stay within 40 MB (before encoding), where each use of a picture counts.
-- A picture that cannot be read stays a link. The run goes on without it, as today.
+- Leave missing, unreadable, oversized and unsupported local pictures linked. Continue with a warning identifying the relative link and reason in the run result, including on a cache hit.
+- Decode the path once before checking containment. Only read regular files within the resolved source directory. Verify the picture format from its contents. Never fetch remote URLs, expand external entities or follow an absolute path.
+- Embed a linked SVG only if it is self-contained. Preserve internal fragments and embedded data. Leave a nested SVG that refers to another file linked and warn without following the reference. This also bounds cycles.
 - Utilities that take `Any`, such as `media.hash.checksum`, still get the original file. Inside a recipe that takes a `Vector`, every step gets the file with the pictures.
 
 The stored hash then covers the pictures too, so editing `photo.png` no longer returns an old cached result.
@@ -37,16 +39,10 @@ The stored hash then covers the pictures too, so editing `photo.png` no longer r
 - **Embed only for tools that ask for it in their contract.** `vector.svg.optimize` would keep small files, but a chain such as optimize, then render, would lose the picture again.
 - **Stop when a linked picture cannot be loaded.** This is honest, but it stops runs that finish today and does not help when the picture is right there.
 
-## Open questions
-
-- Should a relative link to a missing file stop the run, give a warning, or stay silent as today? This proposal leaves it silent.
-- Are 7 MB for one picture and 40 MB for all of them the right limits?
-
 ## Acceptance checks
 
 - A PNG or JPEG picture next to the SVG, or in a folder below it, shows up in the PNG, the PDF and the normalized SVG, and in the web recipes.
 - Links to missing files, other file types, other folders and web addresses leave the SVG unchanged. So do links inside comments and CDATA, and pictures over the size limit or without read permission.
+- Check one missing picture beside a valid picture, a symlink outside the folder, an encoded path outside it, a mislabeled non-image, a nested cycle and repeated uses over the total budget. Only eligible pictures are embedded. Verify the warnings and confirm no outside file or network resource is read.
 - `media.hash.checksum` reports the hash of the original file.
 - Editing the picture gives a new result, and running again without an edit uses the cache.
-
-A working version with these tests is on the branch [`feat/embed-linked-pictures`](https://github.com/Saadia-Asghar/CreativeWorkshop-for-Agents/tree/feat/embed-linked-pictures).
