@@ -45,7 +45,7 @@ def _sheet_markdown(name, rows):
 def _shows_only_a_date(number_format):
     """openpyxl's own check takes HH for part of a date, and YYYY for no date at all."""
     codes = re.sub(r"\\.|_.", "", STRIP_RE.sub("", number_format).split(";")[0]).lower()
-    return bool(re.search("[dy]", codes)) and not re.search(r"[hs]|am/pm|a/p|\[m", codes)
+    return bool(re.search("[dmy]", codes)) and not re.search(r"[hs]|am/pm|a/p|\[m", codes)
 
 
 def _cell_value(cell):

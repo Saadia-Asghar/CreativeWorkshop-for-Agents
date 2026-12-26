@@ -227,7 +227,7 @@ class TestMarkitdownAdapter(unittest.TestCase):
                  ("yyyy-mm-dd h:mm", morning, "2026-01-02 09:30:00"), ("yyyy-mm-dd", morning, "2026-01-02 09:30:00"),
                  ("h:mm", datetime.time(9, 30), "09:30:00"), ("0.00", 2.5, "2.5"), ("General", "2026-01-02 00:00:00", "2026-01-02 00:00:00")]
         cases += [(shown, midnight, "2026-01-02") for shown in (
-            "YYYY-MM-DD", "DD/MM/YYYY", "[White]yyyy-mm-dd", "[$-es-ES]dd/mm/yyyy", '[$-F800]dddd\\,\\ mmmm\\ dd\\,\\ yyyy',
+            "mmm", "mmmm", "YYYY-MM-DD", "DD/MM/YYYY", "[White]yyyy-mm-dd", "[$-es-ES]dd/mm/yyyy", '[$-F800]dddd\\,\\ mmmm\\ dd\\,\\ yyyy',
             'd" this day "mmm', 'yyyy"\u5e74"m"\u6708"d"\u65e5"', "m/d/yy;@")]
         cases += [(shown, midnight, "2026-01-02 00:00:00") for shown in (
             'yyyy "at;" hh:mm', "yyyy-MM-dd HH:mm", "DD.MM.YYYY HH:MM:SS", "m/d/yy h:mm", "yyyy-mm-dd AM/PM", "yyyy\\-mm\\-dd\\THH:MM",
