@@ -164,16 +164,18 @@ class HarfBuzzTests(unittest.TestCase):
             self.assertEqual((data[0]["direction"], data[0]["width"]), (data[1]["direction"], data[1]["width"]))
             return data[0]["direction"], [glyph["cluster"] for glyph in data[0]["glyphs"]]
 
-        for text, direction in (("Hello", "ltr"), ("123", "ltr"), ("", "ltr"), (" - ", "ltr"), ("\u06f1\u06f2\u06f3", "ltr"),
-                                ("\u0661\u0662", "ltr"), ("\u6b22\u8fce", "ltr"), ("\u0633\u0644\u0627\u0645", "rtl"),
-                                ("\u05e9\u05dc\u05d5\u05dd", "rtl"), ("(\u0633\u0644\u0627\u0645!)", "rtl"),
-                                ("\u0633\u0644\u0627\u0645 2026", "ltr"), ("\u0633\u0644\u0627\u0645 Hi", "ltr")):
+        cases = [("Hello", "ltr"), ("123", "ltr"), ("", "ltr"), (" - ", "ltr"), ("۱۲۳", "ltr"), ("١٢", "ltr"),
+                 ("欢迎", "ltr"), ("سلام", "rtl"), ("שלום", "rtl"), ("(سلام!)", "rtl"), ("؟!", "ltr"),
+                 ("سلام ٫", "rtl"), ("سلام 2026", "ltr"), ("سلام ٢٠٢٦", "ltr"), ("سلام ۲۰۲۶", "ltr"),
+                 ("سلام Hi", "ltr"), ("سلام 欢迎", "ltr")]
+        for text, direction in cases:
             with self.subTest(text=text):
-                self.assertEqual(shaped(text), shaped(text, direction="ltr"))
-                self.assertEqual(shaped(text)[0], "ltr")
-                self.assertEqual(shaped(text, direction="auto"), shaped(text, direction=direction))
-                self.assertEqual(shaped(text, direction="auto")[0], direction)
-                order = shaped(text, direction="auto")[1]
+                default = shaped(text)
+                self.assertEqual(default, shaped(text, direction="ltr"))
+                self.assertEqual(default[0], "ltr")
+                detected, order = shaped(text, direction="auto")
+                self.assertEqual((detected, order), shaped(text, direction=direction))
+                self.assertEqual(detected, direction)
                 self.assertEqual(order, sorted(order, reverse=direction == "rtl"))
         self.assertEqual(shaped("\u0633\u0644", direction="ltr"), ("ltr", [0, 1]))
         self.assertEqual(shaped("Hi", direction="rtl"), ("rtl", [1, 0]))

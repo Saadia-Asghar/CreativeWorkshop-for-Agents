@@ -84,11 +84,11 @@ def _shape(inp, text, font_size, direction):
 
 
 def _direction(text, wanted):
-    """Text without letters of a right-to-left script, or mixed with numbers or Latin, stays left to right."""
     if wanted in ("ltr", "rtl"):
         return wanted
-    kinds = {unicodedata.bidirectional(char) for char in text}
-    return "rtl" if kinds & {"R", "AL"} and not kinds & {"L", "EN", "AN"} else "ltr"
+    letter_directions = {unicodedata.bidirectional(char) for char in text if char.isalpha()}
+    has_digits = any(char.isdecimal() for char in text)
+    return "rtl" if letter_directions & {"R", "AL"} and "L" not in letter_directions and not has_digits else "ltr"
 
 
 def shape_measure(inp, s, out_dir):
