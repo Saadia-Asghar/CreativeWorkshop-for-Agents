@@ -1,0 +1,34 @@
+capability: video.encode.package-stream
+version: 1.0.0
+summary: Package a video for adaptive streaming as HLS or DASH, with a bitrate ladder, bundled in a ZIP archive.
+inputs:
+  video: { type: Video, primary: true }
+outputs:
+  archive: { type: Archive, primary: true, description: "ZIP with the playlists or manifest, the segments, and manifest.json" }
+settings:
+  format:
+    type: string
+    enum: [hls, dash]
+    default: hls
+    description: hls writes master.m3u8, one playlist per rendition, and .ts segments; dash writes manifest.mpd and .m4s segments
+  ladder:
+    type: array
+    default: [1080, 720, 480]
+    description: >-
+      renditions to write. A list, or that list as JSON text. Each item is a height such as 720 or "720p",
+      or an object with height and optionally video_bitrate and audio_bitrate in kbps.
+      Omitted uses 1080, 720 and 480. Heights above the source are lowered to the source height,
+      and repeats are removed. If every height is above the source, the source size is kept as one rendition.
+  segment_duration:
+    type: number
+    minimum: 1
+    maximum: 30
+    default: 4
+    description: target length of each segment in seconds
+  audio_bitrate:
+    type: integer
+    minimum: 32
+    maximum: 320
+    default: 96
+    description: sound bitrate in kbps for each rendition, unless that rendition sets its own audio_bitrate
+deterministic: true

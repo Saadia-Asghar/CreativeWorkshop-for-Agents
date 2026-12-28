@@ -945,6 +945,74 @@ class Adapter(unittest.TestCase):
             sheet = self.from_frames("animation.sprite.pack", frames)["sprite_sheet"]
             self.assertEqual([entry["name"] for entry in sheet["props"]["atlas"]], expected)
 
+    def unpack_sprites(self, atlas, path=None):
+        atlas_path = os.path.join(self.dir, "atlas.json")
+        with open(atlas_path, "w", encoding="utf-8") as f:
+            json.dump(atlas, f)
+        return self.call({"method": "invoke", "params": {
+            "capability": "animation.sprite.unpack@1",
+            "inputs": {"image": {"path": path or self.rgba}, "atlas": {"path": atlas_path}},
+            "output_dir": self.dir,
+        }})[0]
+
+    def test_unpack_recovers_packed_frames_without_padding_or_empty_cells(self):
+        originals = {
+            "run/1.png": Image.new("RGBA", (8, 3), (20, 40, 60, 128)),
+            "walk/1.png": Image.new("RGBA", (3, 5), (250, 150, 50, 0)),
+            "walk/2.png": Image.new("RGBA", (7, 2), (1, 2, 3, 255)),
+        }
+        frames = self.frames_zip(list(originals.items()))
+        sheet = self.from_frames("animation.sprite.pack", frames, {"columns": 2, "padding": 3})["sprite_sheet"]
+        result = self.unpack_sprites(sheet["props"], sheet["path"])["result"]["outputs"]["frames"]
+        self.assertEqual(result["props"]["frame_count"], 3)
+        with zipfile.ZipFile(result["path"]) as archive:
+            self.assertEqual(archive.namelist(), [*originals, "manifest.json"])
+            manifest = json.loads(archive.read("manifest.json"))
+            self.assertEqual(manifest["frame_count"], 3)
+            for entry, frame in zip(manifest["frames"], sheet["props"]["atlas"], strict=True):
+                self.assertEqual(entry, {**frame, "file": frame["name"]})
+                source = originals[entry["name"]]
+                with Image.open(io.BytesIO(archive.read(entry["file"]))) as png:
+                    self.assertEqual(png.format, "PNG")
+                    self.assertEqual(png.size, source.size)
+                    self.assertEqual(png.tobytes(), source.tobytes())
+
+    def test_unpack_uses_atlas_order_and_includes_the_last_pixel(self):
+        atlas = [{"name": "walk/10", "x": 39, "y": 19, "w": 1, "h": 1},
+                 {"name": "歩く/2.png", "x": 0, "y": 0, "w": 1, "h": 1}]
+        result = self.unpack_sprites(atlas)["result"]["outputs"]["frames"]
+        with open(result["path"], "rb") as f:
+            first = f.read()
+        with zipfile.ZipFile(io.BytesIO(first)) as archive:
+            self.assertEqual(archive.namelist(), ["walk/10.png", "歩く/2.png", "manifest.json"])
+            for name, expected in [("walk/10.png", (10, 20, 30, 255)), ("歩く/2.png", (0, 0, 0, 0))]:
+                with Image.open(io.BytesIO(archive.read(name))) as frame:
+                    self.assertEqual(frame.getpixel((0, 0)), expected)
+        self.unpack_sprites(atlas)
+        with open(result["path"], "rb") as f:
+            self.assertEqual(f.read(), first)
+
+    def test_unpack_rejects_bad_atlases_before_writing_any_frames(self):
+        good = {"name": "walk", "x": 0, "y": 0, "w": 4, "h": 5}
+        for atlas in ([], {}, {"atlas": "bad"}, [None], [good, {"name": "run"}]):
+            with self.subTest(atlas=atlas):
+                self.assertIn("error", self.unpack_sprites(atlas))
+        for change in ({"x": -1}, {"y": 16}, {"w": 41}, {"h": 0}, {"h": True}, {"x": 1.5},
+                       {"name": "../outside"}, {"name": "/absolute"}, {"name": "C:\\frame"},
+                       {"name": "CON.png"}, {"name": "WALK.PNG"}, {"name": "walk.png/child"},
+                       {"name": "manifest.json/idle.png"}, {"name": "MANIFEST.Json/walk/1.png"}):
+            with self.subTest(change=change):
+                bad = {"name": "run", **change}
+                response = self.unpack_sprites([good, {**good, **bad}])
+                self.assertIn("Atlas entry 2", response["error"]["data"]["message"])
+                self.assertFalse(os.path.exists(os.path.join(self.dir, "sprites.zip")))
+
+    def test_unpack_rejects_multiple_sheets(self):
+        path = os.path.join(self.dir, "sheets.gif")
+        Image.new("RGB", (4, 4), "red").save(path, save_all=True, append_images=[Image.new("RGB", (4, 4), "blue")])
+        response = self.unpack_sprites([{"name": "walk", "x": 0, "y": 0, "w": 4, "h": 4}], path)
+        self.assertIn("single-frame", response["error"]["data"]["message"])
+
     def test_white_balance_ignores_transparent_pixels(self):
         for method in ("gray-world", "white-patch"):
             pixels = set()

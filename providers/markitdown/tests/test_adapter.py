@@ -54,6 +54,62 @@ class TestMarkitdownAdapter(unittest.TestCase):
             self.convert(self.xlsx, "csv", "Missing")
         self.assertIn("Private", adapter._extract_markdown(self.xlsx))
 
+    def test_formulas_nobody_calculated_are_not_taken_for_empty_cells(self):
+        path = os.path.join(self.tmp.name, "formulas.xlsx")
+        wb = openpyxl.Workbook()
+        wb.active.append(["Item", "Total"])
+        wb.active.append(["Tea", "=2*3"])
+        wb.active.append(["Sum", "=SUM(B2:B2)"])
+        wb.active.append(["None", None])
+        wb.save(path)
+
+        def rows():
+            with open(self.convert(path, "csv"), encoding="utf-8", newline="") as f:
+                return list(csv.reader(f))
+
+        self.assertEqual(rows(), [["Item", "Total"], ["Tea", "=2*3"], ["Sum", "=SUM(B2:B2)"], ["None", ""]])
+        self.assertIn("| Sum | =SUM(B2:B2) |", adapter._extract_markdown(path))
+
+        # as Excel writes them: with a result, and marked as text when that is empty
+        with zipfile.ZipFile(path) as source:
+            files = {name: source.read(name) for name in source.namelist()}
+        sheet = files["xl/worksheets/sheet1.xml"].decode()
+        self.assertEqual(sheet.count("</f><v"), 2)
+        sheet = sheet.replace('<c r="B3"', '<c r="B3" t="str"').replace("<f>2*3</f><v></v>", "<f>2*3</f><v>6</v>").replace("<f>2*3</f><v />", "<f>2*3</f><v>6</v>")
+        with zipfile.ZipFile(path, "w") as target:
+            for name, data in files.items():
+                target.writestr(name, sheet if name == "xl/worksheets/sheet1.xml" else data)
+        self.assertEqual(rows(), [["Item", "Total"], ["Tea", "6"], ["Sum", ""], ["None", ""]])
+
+        # Row and cell references can be omitted, and a text formula can lack its value element.
+        sheet = ('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                 '<row><c><f>1+1</f><v/></c><c r="C1" t="str"><f>"tea"</f></c>'
+                 '<c t="str"><f>""</f><v/></c><c><v>5</v></c></row>'
+                 '<row><c><f>2+2</f></c></row></sheetData></worksheet>')
+        with zipfile.ZipFile(path, "w") as target:
+            for name, data in files.items():
+                target.writestr(name, sheet if name == "xl/worksheets/sheet1.xml" else data)
+        self.assertEqual(rows(), [["=1+1", "", '="tea"', "", "5"], ["=2+2", "", "", "", ""]])
+        self.assertIn('="tea"', adapter._extract_markdown(path))
+
+        # groups that share a formula, and formulas that openpyxl refuses
+        for cells, expected in (('<c r="A1"><f t="shared" ref="A1:A2" si="0">B1+1</f></c>|<c r="A2"><f t="shared" si="0"/></c>', ["=B1+1", "=B2+1"]),
+                                ('<c r="A1"><f t="shared" ref="A1:A2" si="0">"abc</f></c>|<c r="A2"><f t="shared" si="0"/></c>', ['="abc', '="abc']),
+                                ('<c r="B2"><f t="shared" ref="A1:B2" si="0">A1+1</f><v>1</v></c>|<c r="A1"><f t="shared" si="0"/></c>', None),
+                                ('<c r="A1"><f t="shared" ref="A1:A2" si="0">A0+1</f><v>1</v></c>|<c r="A2"><f>1+1</f></c>', ["1", "=1+1"]),
+                                ('<c r="A1"><f t="dataTable" r1="B1"/></c>|<c r="A2"><f/></c><c r="B2"><v>3</v></c>', None)):
+            sheet = ('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">'
+                     + cells.replace("|", '</row><row r="2">') + "</row></sheetData></worksheet>")
+            with zipfile.ZipFile(path, "w") as target:
+                for name, data in files.items():
+                    target.writestr(name, sheet if name == "xl/worksheets/sheet1.xml" else data)
+            with self.subTest(cells=cells):
+                got = rows()
+                if expected:
+                    self.assertEqual([row[0] for row in got], expected)
+                else:
+                    self.assertTrue(got)
+
     def test_reads_cells_outside_a_stale_sheet_size(self):
         path = os.path.join(self.tmp.name, "stale.xlsx")
         with zipfile.ZipFile(self.xlsx) as source, zipfile.ZipFile(path, "w") as target:

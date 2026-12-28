@@ -79,12 +79,14 @@ bindings:
   - video.effects.hide-areas@1
   - video.encode.change-frame-rate@1
   - video.encode.compress@1
+  - video.encode.package-stream@1
   - video.format.convert@1
   - video.format.to-animation@1
   - video.frames.assemble@1
   - video.frames.contact-sheet@1
   - video.frames.extract@1
   - video.frames.thumbnail@1
+  - video.frames.to-sprite-sheet@1
   - video.generate.audiogram@1
   - video.stabilize.deshake@1
   - video.subtitle.add-track@1
@@ -92,7 +94,9 @@ bindings:
   - video.subtitle.convert@1
   - video.timeline.apply-edit-blueprint@1
   - video.timeline.change-speed@1
+  - video.timeline.speed-ramp@1
   - video.timeline.concat@1
+  - video.timeline.loop@1
   - video.timeline.replace-range@1
   - video.timeline.cut-out@1
   - video.timeline.split@1
@@ -103,7 +107,7 @@ bindings:
   - video.transform.scale@1
   - video.transition.crossfade@1
 
-version: 0.8.1
+version: 0.9.0
 status: experimental
 license: Apache-2.0
 maintainers: []

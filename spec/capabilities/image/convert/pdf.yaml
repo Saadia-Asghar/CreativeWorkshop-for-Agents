@@ -1,0 +1,29 @@
+capability: image.convert.pdf
+version: 1.0.0
+summary: Combine photos, scans or other images into one PDF document, one picture per page.
+inputs:
+  image: { type: Image, primary: true }
+outputs:
+  document: { type: Document, primary: true }
+settings:
+  extra_images:
+    type: string
+    default: ""
+    description: comma-separated paths to the pictures that follow, in page order
+  paper:
+    type: string
+    enum: [a3, a4, a5, us-letter, us-legal, picture]
+    default: a4
+    description: "page size (picture gives each page the shape of its picture)"
+  orientation:
+    type: string
+    enum: [auto, portrait, landscape]
+    default: auto
+    description: "how pages stand (auto turns the page for a wide picture; not used when paper is picture)"
+  margin_mm:
+    type: number
+    minimum: 0
+    maximum: 50
+    default: 10
+    description: empty space in millimetres around each picture
+deterministic: true

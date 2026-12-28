@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -10,7 +11,7 @@ import unittest
 import zipfile
 
 import fitz
-from PIL import Image
+from PIL import Image, ImageCms, ImageDraw
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "adapter.py")
@@ -856,6 +857,173 @@ class PyMuPdfTests(AdapterTestCase):
             self.assertIn("document.pdf.decrypt", reply["error"]["message"])
 
 
+class InterleaveTests(AdapterTestCase):
+    def scan(self, name, numbers):
+        path = os.path.join(self.tmp, name + ".pdf")
+        with fitz.open() as doc:
+            for number in numbers:
+                page = doc.new_page(width=200 + number, height=300)
+                page.set_cropbox(fitz.Rect(10, 10, 190, 290))
+                page.set_rotation(90 * (number % 4))
+                if number:
+                    page.insert_text((40, 60), str(number))
+            doc.save(path)
+        return path
+
+    def interleave(self, fronts, backs, **settings):
+        inputs = {"document": {"path": fronts}}
+        if backs:
+            inputs["backs"] = {"path": backs}
+        return self.call({"method": "invoke", "params": {
+            "capability": "document.pdf.interleave@1", "settings": settings,
+            "inputs": inputs, "output_dir": self.tmp,
+        }})[0]
+
+    def test_both_back_orders_preserve_page_geometry_and_searchable_text(self):
+        fronts = self.scan("fronts", [1, 3, 5])
+        for numbers, settings in [([2, 4, 6], {}), ([6, 4, 2], {"back_order": "reversed"})]:
+            with self.subTest(numbers=numbers):
+                backs = self.scan("backs", numbers)
+                result = self.interleave(fronts, backs, **settings)["result"]["outputs"]["document"]
+                self.assertEqual(result["props"]["pages"], 6)
+                with fitz.open(result["path"]) as doc:
+                    self.assertEqual(len(doc), 6)
+                    for number, page in enumerate(doc, 1):
+                        self.assertEqual(page.get_text().strip(), str(number))
+                        self.assertEqual(page.mediabox.width, 200 + number)
+                        self.assertEqual(page.cropbox, fitz.Rect(10, 10, 190, 290))
+                        self.assertEqual(page.rotation, 90 * (number % 4))
+
+    def test_blank_back_is_kept_and_last_front_stays_last(self):
+        fronts = self.scan("fronts", [1, 3, 5])
+        backs = self.scan("backs", [4, 0])
+        result = self.interleave(fronts, backs, back_order="reversed")["result"]["outputs"]["document"]
+        self.assertEqual(result["props"]["front_pages"], 3)
+        self.assertEqual(result["props"]["back_pages"], 2)
+        with fitz.open(result["path"]) as doc:
+            self.assertEqual([page.get_text().strip() for page in doc], ["1", "", "3", "4", "5"])
+
+    def test_internal_links_follow_pages_from_each_scan(self):
+        fronts, backs = [os.path.join(self.tmp, name + ".pdf") for name in ("fronts", "backs")]
+        area, target = fitz.Rect(35, 45, 140, 75), fitz.Point(25, 40)
+        for path in (fronts, backs):
+            with fitz.open() as doc:
+                for _ in range(2):
+                    doc.new_page()
+                doc[1].set_cropbox(fitz.Rect(10, 15, 500, 700))
+                doc[1].set_rotation(90)
+                doc[0].insert_link({"kind": fitz.LINK_GOTO, "from": area, "page": 1, "to": target})
+                doc[0].insert_link({"kind": fitz.LINK_URI, "from": area + (0, 40, 0, 40),
+                                    "uri": "https://example.com"})
+                doc.save(path)
+        with fitz.open(fronts) as source:
+            expected = source[0].get_links()[0]
+        result = self.interleave(fronts, backs, back_order="reversed")["result"]["outputs"]["document"]
+        with fitz.open(result["path"]) as doc:
+            for first, second in ((0, 2), (3, 1)):
+                link, external = doc[first].get_links()
+                self.assertEqual((link["kind"], link["page"], link["from"], link["to"]),
+                                 (fitz.LINK_GOTO, second, expected["from"], expected["to"]))
+                self.assertEqual(external["uri"], "https://example.com")
+
+    def test_mismatches_report_both_counts_before_writing(self):
+        for a, b in [(1, 2), (3, 1)]:
+            fronts = self.scan("fronts", range(a))
+            backs = self.scan("backs", range(b))
+            message = self.interleave(fronts, backs)["error"]["message"]
+            self.assertIn(f"{a} front pages and {b} back pages", message)
+            self.assertFalse(os.path.exists(os.path.join(self.tmp, "interleaved.pdf")))
+
+    def test_missing_backs_and_invalid_order(self):
+        self.assertIn("backs", self.interleave(PDF, None)["error"]["message"])
+        self.assertIn("back_order", self.interleave(PDF, PDF, back_order="auto")["error"]["message"])
+
+    def test_rejects_locked_and_layered_scans_on_either_side(self):
+        locked = os.path.join(self.tmp, "locked.pdf")
+        layered = os.path.join(self.tmp, "layers.pdf")
+        with fitz.open(PDF) as doc:
+            doc.save(locked, encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="x", owner_pw="y")
+            doc.add_ocg("Hidden", on=False)
+            doc.save(layered)
+        for source, message in [(locked, "decrypt"), (layered, "layers")]:
+            for inputs in [(source, PDF), (PDF, source)]:
+                self.assertIn(message, self.interleave(*inputs)["error"]["message"])
+
+
+class BookmarkTests(AdapterTestCase):
+    def bookmarks(self, source, **settings):
+        return self.call({"method": "invoke", "params": {
+            "capability": "document.pdf.bookmarks@1", "settings": settings,
+            "inputs": {"document": {"path": source}}, "output_dir": self.tmp,
+        }})[0]
+
+    def test_headings_link_to_sections_without_changing_the_pages(self):
+        source = os.path.join(self.tmp, "manual.pdf")
+        with fitz.open() as doc:
+            for chapter in ("Getting started", "Printing"):
+                page = doc.new_page()
+                page.insert_text((40, 40), "Workshop handbook", fontsize=22)
+                page.insert_text((40, 160), chapter, fontsize=20)
+                page.insert_text((40, 320), "Materials", fontsize=15)
+                page.insert_text((40, 360), "Pack two sheets of paper and a pencil for each participant.")
+                page.insert_text((40, 500), "Hidden notes", fontsize=25, render_mode=3)
+            doc.save(source)
+        reply = self.bookmarks(source)
+        self.assertNotIn("error", reply)
+        with fitz.open(reply["result"]["outputs"]["document"]["path"]) as out, fitz.open(source) as original:
+            self.assertEqual(out.get_toc(), [[1, "Getting started", 1], [2, "Materials", 1],
+                                             [1, "Printing", 2], [2, "Materials", 2]])
+            for entry, baseline in zip(out.get_toc(False), [160, 320, 160, 320]):
+                dest = entry[3]
+                self.assertEqual(dest["page"], entry[2] - 1)
+                self.assertTrue(baseline - 50 < dest["to"].y < baseline)
+            self.assertEqual(len(out), len(original))
+            for before, after in zip(original, out):
+                self.assertEqual(before.get_pixmap().samples, after.get_pixmap().samples)
+                self.assertEqual(before.get_text(), after.get_text())
+
+    def test_targets_follow_the_displayed_crop_at_every_rotation(self):
+        source = os.path.join(self.tmp, "rotated.pdf")
+        with fitz.open() as doc:
+            for angle in (0, 90, 180, 270):
+                page = doc.new_page(width=400, height=600)
+                page.insert_text((100, 180), f"Part {angle}", fontsize=20)
+                page.set_cropbox(fitz.Rect(30, 70, 370, 490))
+                page.set_rotation(angle)
+            doc.save(source)
+        reply = self.bookmarks(source, min_size=18)
+        with fitz.open(reply["result"]["outputs"]["document"]["path"]) as doc:
+            entries = doc.get_toc(False)
+            self.assertEqual(len(entries), 4)
+            for page, entry in zip(doc, entries):
+                heading = page.search_for(entry[1])[0] * page.rotation_matrix
+                self.assertEqual(entry[3]["page"], page.number)
+                self.assertAlmostEqual(entry[3]["to"].x, 0, places=2)
+                self.assertAlmostEqual(entry[3]["to"].y, heading.y0 - 12, places=2)
+
+    def test_minimum_size_and_existing_bookmarks(self):
+        source = os.path.join(self.tmp, "slides.pdf")
+        with fitz.open() as doc:
+            doc.new_page().insert_text((50, 120), "Overview", fontsize=18)
+            doc.save(source)
+        self.assertIn("no headings", self.bookmarks(source)["error"]["message"])
+        reply = self.bookmarks(source, min_size=18)
+        output = reply["result"]["outputs"]["document"]["path"]
+        self.assertIn("already", self.bookmarks(output)["error"]["message"])
+        with fitz.open(output) as doc:
+            self.assertEqual(doc.get_toc(), [[1, "Overview", 1]])
+
+    def test_scans_and_certified_documents_are_not_rewritten(self):
+        scan = os.path.join(os.path.dirname(PDF), "scan.pdf")
+        self.assertIn("no headings", self.bookmarks(scan)["error"]["message"])
+        source = os.path.join(self.tmp, "certified.pdf")
+        with fitz.open(PDF) as doc:
+            doc.xref_set_key(doc.pdf_catalog(), "Perms", "<</DocMDP << /Type /Sig >>>>")
+            doc.save(source)
+        self.assertIn("signed", self.bookmarks(source)["error"]["message"])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "bookmarked.pdf")))
+
+
 class ScanCleanupTests(AdapterTestCase):
     def clean(self, source, **settings):
         return self.call({"method": "invoke", "params": {
@@ -1678,6 +1846,150 @@ class FillFormTests(AdapterTestCase):
             doc.xref_set_key(doc[0].xref, "Annots", annots[:-1] + f" {xref} 0 R]")
             doc.saveIncr()
         self.assertIn("signed", self.fill({"name": "x"}, form=path)["error"]["message"])
+
+
+class ImagesToPdfTests(AdapterTestCase):
+    def picture(self, name, size=(300, 200), turn=None, **options):
+        """A blue picture whose upper left corner is red when it is held upright."""
+        image = Image.new("RGB", size, (30, 60, 200))
+        ImageDraw.Draw(image).rectangle((0, 0, size[0] // 3, size[1] // 3), fill=(230, 20, 20))
+        exif = Image.Exif()
+        exif[0x010F] = "SecretCamera"
+        if turn:
+            exif[0x0112] = turn
+            image = image.transpose({2: Image.Transpose.FLIP_LEFT_RIGHT, 3: Image.Transpose.ROTATE_180,
+                                     4: Image.Transpose.FLIP_TOP_BOTTOM, 5: Image.Transpose.TRANSPOSE,
+                                     6: Image.Transpose.ROTATE_90, 7: Image.Transpose.TRANSVERSE,
+                                     8: Image.Transpose.ROTATE_270}[turn])
+        path = os.path.join(self.tmp, name)
+        image.save(path, exif=exif, **options)
+        return path
+
+    def convert(self, *paths, **settings):
+        return self.call({"method": "invoke", "params": {
+            "capability": "image.convert.pdf@1", "settings": {**settings, "extra_images": ",".join(paths[1:])},
+            "inputs": {"image": {"path": paths[0]}}, "output_dir": self.tmp}})[0]
+
+    def pdf(self, *paths, **settings):
+        result = self.convert(*paths, **settings)["result"]["outputs"]["document"]
+        with open(result["path"], "rb") as f:       # Windows can't replace a PDF that is still open
+            doc = fitz.open(stream=f.read(), filetype="pdf")
+        self.addCleanup(doc.close)
+        self.assertEqual(result["props"]["pages"], len(doc))
+        return doc
+
+    def assertUpright(self, page, size):
+        """The picture is whole and in the middle, with its red corner at the upper left."""
+        box = fitz.Rect(page.get_image_info()[0]["bbox"])
+        self.assertAlmostEqual(box.width / box.height, size[0] / size[1], delta=0.01)
+        self.assertAlmostEqual(box.x0 + box.x1, page.rect.width, delta=0.5)
+        self.assertAlmostEqual(box.y0 + box.y1, page.rect.height, delta=0.5)
+        pix = page.get_pixmap()
+        for x, y, red in ((0.1, 0.1, True), (0.9, 0.1, False), (0.1, 0.9, False), (0.9, 0.9, False)):
+            r, _, b = pix.pixel(int(box.x0 + box.width * x), int(box.y0 + box.height * y))
+            self.assertEqual(r > b, red, (x, y))
+
+    def test_pictures_become_pages_in_the_order_given(self):
+        wide, tall, comma = self.picture("wide.jpg"), self.picture("tall.png", (200, 300)), self.picture("a, b.jpg")
+        doc = self.pdf(wide, tall, comma)
+        self.assertEqual([(round(p.rect.width), round(p.rect.height)) for p in doc], [(842, 595), (595, 842), (842, 595)])
+        for page, size in zip(doc, ((300, 200), (200, 300), (300, 200))):
+            self.assertUpright(page, size)
+
+    def test_photos_taken_sideways_or_mirrored_stand_upright(self):
+        for size in ((300, 200), (200, 300)):
+            doc = self.pdf(*(self.picture(f"{turn}.jpg", size, turn) for turn in range(2, 9)))
+            for turn, page in enumerate(doc, 2):
+                with self.subTest(size=size, turn=turn):
+                    self.assertEqual(page.rect.width > page.rect.height, size[0] > size[1])
+                    self.assertUpright(page, size)
+
+    def test_a_photo_keeps_its_pixels_and_loses_its_camera_notes(self):
+        icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        for options in ({}, {"progressive": True}, {"icc_profile": icc}, {"restart_marker_blocks": 2}):
+            with self.subTest(options=list(options)):
+                photo = self.picture("photo.jpg", turn=6, comment="SecretPlace", **options)
+                with open(photo, "r+b") as f:           # phones add a second picture, with its own notes
+                    f.write(f.read() * 2)
+                doc = self.pdf(photo)
+                xref = doc[0].get_images()[0][0]
+                stored = doc.xref_stream_raw(xref)
+                self.assertNotIn(b"Secret", stored)
+                space = doc.xref_object(int(doc.xref_get_key(xref, "ColorSpace")[1].split()[0]))
+                profile = doc.xref_stream(int(re.search(r"ICCBased (\d+)", space)[1]))
+                self.assertEqual(profile == icc, "icc_profile" in options)
+                with Image.open(photo) as before, Image.open(io.BytesIO(stored)) as after:
+                    self.assertEqual(before.tobytes(), after.tobytes())
+                self.assertUpright(doc[0], (300, 200))
+
+    def test_a_preview_inside_the_photo_is_left_out(self):
+        photo = self.picture("photo.jpg")
+        with open(photo, "rb") as f:
+            data = f.read()
+        self.assertEqual(data[2:11], b"\xff\xe0\x00\x10JFIF\0")
+        preview = b"Secret" * 2                     # 2 x 2 pixels of 3 bytes
+        inside = data[:4] + (16 + len(preview)).to_bytes(2, "big") + data[6:18] + b"\x02\x02" + preview + data[20:]
+        extension = b"JFXX\0\x13\x02\x02" + preview
+        after = data[:20] + b"\xff\xe0" + (2 + len(extension)).to_bytes(2, "big") + extension + data[20:]
+        for name, changed in (("inside", inside), ("after", after)):
+            with self.subTest(name=name):
+                with open(photo, "wb") as f:
+                    f.write(changed)
+                doc = self.pdf(photo)
+                stored = doc.xref_stream_raw(doc[0].get_images()[0][0])
+                self.assertNotIn(b"Secret", stored)
+                with Image.open(photo) as before, Image.open(io.BytesIO(stored)) as kept:
+                    self.assertEqual(before.tobytes(), kept.tobytes())
+
+    def test_every_page_of_a_scanned_tiff_is_kept(self):
+        path = os.path.join(self.tmp, "scan.tiff")
+        Image.new("1", (200, 300), 1).save(path, save_all=True, append_images=[Image.new("L", (300, 200), 90)])
+        doc = self.pdf(path)
+        self.assertEqual([p.get_pixmap().pixel(300, 300)[0] for p in doc], [255, 90])
+
+    def test_transparency_is_white_and_deep_or_print_colours_are_right(self):
+        cases = {"clear.png": (Image.new("RGBA", (50, 50), (200, 0, 0, 0)), (255, 255, 255)),
+                 "deep.png": (Image.new("I;16", (50, 50), 128 * 257), (128, 128, 128)),
+                 "print.tiff": (Image.new("CMYK", (50, 50), (0, 255, 255, 0)), (255, 0, 0)),
+                 "print.jpg": (Image.new("CMYK", (50, 50), (0, 255, 255, 0)), (255, 0, 0)),
+                 "indexed.gif": (Image.new("RGB", (50, 50), (0, 0, 255)).convert("P"), (0, 0, 255))}
+        for name, (image, expected) in cases.items():
+            with self.subTest(name=name):
+                path = os.path.join(self.tmp, name)
+                image.save(path)
+                seen = self.pdf(path)[0].get_pixmap().pixel(297, 421)
+                for a, b in zip(seen, expected):
+                    self.assertAlmostEqual(a, b, delta=3)
+
+    def test_paper_orientation_and_margin(self):
+        photo = self.picture("photo.jpg")
+        for settings, page, box in (
+                ({"paper": "us-letter", "margin_mm": 0, "orientation": "portrait"}, (612, 792), (612, 408)),
+                ({"paper": "a5", "margin_mm": 25.4, "orientation": "landscape"}, (595, 420), (414, 276)),
+                ({"paper": "picture", "margin_mm": 0}, (842, 561.3), (842, 561.3)),
+                ({"paper": "picture", "margin_mm": 25.4}, (986, 705.3), (842, 561.3))):
+            with self.subTest(settings=settings):
+                shown = self.pdf(photo, **settings)[0]
+                found = fitz.Rect(shown.get_image_info()[0]["bbox"])
+                for a, b in zip((*shown.rect.br, found.width, found.height), (*page, *box)):
+                    self.assertAlmostEqual(a, b, delta=1)
+        for bad in ({"paper": "a9"}, {"orientation": "up"}, {"margin_mm": 51}, {"margin_mm": float("nan")}):
+            self.assertIn("error", self.convert(photo, **bad))
+
+    def test_a_picture_that_cannot_be_used_is_named_and_no_pdf_is_made(self):
+        good = self.picture("good.jpg")
+        broken = self.picture("broken.jpg", (900, 900))
+        with open(broken, "r+b") as f:
+            f.truncate(os.path.getsize(broken) // 2)
+        moving = os.path.join(self.tmp, "moving.gif")
+        Image.new("L", (9, 9)).save(moving, save_all=True, append_images=[Image.new("L", (9, 9), 255)])
+        notes = os.path.join(self.tmp, "notes.png")
+        with open(notes, "w") as f:
+            f.write("words")
+        for bad in (broken, moving, notes, os.path.join(self.tmp, "missing.jpg")):
+            with self.subTest(bad=os.path.basename(bad)):
+                self.assertIn(os.path.basename(bad), self.convert(good, bad)["error"]["message"])
+                self.assertFalse(os.path.exists(os.path.join(self.tmp, "pictures.pdf")))
 
 
 if __name__ == "__main__":

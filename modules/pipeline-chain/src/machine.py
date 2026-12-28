@@ -12,6 +12,9 @@ import os
 import yaml
 
 
+DEVELOP_RAW = "run image.format.develop-raw on the RAW photo first, then pass the developed image"
+
+
 class _RecipeLoader(yaml.SafeLoader):
     def __init__(self, stream):
         super().__init__(stream)
@@ -267,8 +270,13 @@ class Pipeline:
                     path = locate(item.strip())
                     if not os.path.isfile(path):
                         raise _error("input.not-found", f"no file at {path}", f"check {name}", step["where"])
+                    kind = self.registry.type_for_file(path)
+                    # Legacy image settings carry paths rather than typed input ports.
+                    if kind == "RawImage" and name in ("extra_images", "overlay_path", "top_path", "mask_path", "reference"):
+                        raise _error("wire.type-mismatch", f"{path} is RawImage, but {name} needs a rendered file",
+                                     DEVELOP_RAW, step["where"])
                     if step["deterministic"]:
-                        path = self.store.put(path, self.registry.type_for_file(path) or "Any")["path"]
+                        path = self.store.put(path, kind or "Any")["path"]
                     resolved.append(path)
                 step["settings"][name] = ",".join(resolved)
         return recipe, steps, outputs, refs
@@ -283,6 +291,8 @@ class Pipeline:
             kind = self.registry.type_for_file(path, wanted)
             if not os.path.isfile(path):
                 raise _error("input.not-found", f"no file at {path}", "check the path")
+            if wanted == "Image" and kind == "RawImage":
+                raise _error("wire.type-mismatch", f"{path} is RawImage, but {recipe['name']} takes Image", DEVELOP_RAW)
             if wanted != "Any" and kind != wanted:
                 raise _error("wire.type-mismatch", f"{path} is {kind or 'an unknown type'}, but "
                              f"{recipe['name']} takes {wanted}", "pass a file of the right type")

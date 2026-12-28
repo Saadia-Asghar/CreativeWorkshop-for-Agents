@@ -57,6 +57,93 @@ class Xhtml2PdfTests(unittest.TestCase):
             "inputs": {"document": {"path": path, "format": "html"}}, "output_dir": self.tmp,
         }})[0]
 
+    def lines(self, html):
+        """The lines of text in the PDF, as the renderer draws them."""
+        drawn = []
+        original = adapter.textobject.PDFTextObject._formatText
+
+        def note(text_object, text):
+            drawn.append((text_object, round(text_object.getY(), 1), text if isinstance(text, str) else text.decode("utf-8")))
+            return original(text_object, text)
+
+        path = os.path.join(self.tmp, "page.html")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(html)
+        with patch.object(adapter.textobject.PDFTextObject, "_formatText", note):
+            adapter.html_to_pdf(path, {}, self.tmp)
+        rows = {}
+        for block, y, text in drawn:        # positions start again in every block
+            rows[id(block), y] = rows.get((id(block), y), "") + text
+        return [text.strip() for text in rows.values() if text.strip()]
+
+    def test_sections_of_a_page_start_on_their_own_line(self):
+        for tag in ("article", "aside", "details", "figcaption", "figure", "footer", "header", "hgroup", "legend",
+                    "main", "nav", "section", "summary"):
+            with self.subTest(tag=tag):
+                self.assertEqual(self.lines(f"<{tag}>one</{tag}><{tag}>two</{tag}>"), ["one", "two"])
+        # the styles of the page still decide
+        self.assertEqual(self.lines("<style>section{display:inline}</style><section>one</section><section>two</section>"), ["onetwo"])
+        many = "".join(f"<p>line {n}</p>" for n in range(150))
+        self.assertGreater(len(self.lines(f'<section style="border:1px solid #000">{many}</section>')), 40)
+
+    def test_what_a_page_hides_is_not_printed(self):
+        self.assertEqual(self.lines("<p>a</p><p hidden>b</p><template><p>c</p></template><section hidden>d</section><p>e</p>"), ["a", "e"])
+        self.assertEqual(self.lines("<style>.on{display:block}</style><p hidden class=on>a</p>"), ["a"])
+
+    def fields(self, html):
+        """The fields in the PDF: the value of a text or a box, and whether a round button is chosen."""
+        found = []
+        forms = adapter.xhtml2pdf_reportlab.pdfform
+        with patch.object(forms, "textFieldRelative", lambda *a, value, **k: found.append(value)), \
+                patch.object(forms, "selectFieldRelative", lambda c, title, value, *a: found.append(value)), \
+                patch.object(forms, "buttonFieldRelative", lambda c, title, value, *a: found.append(value)), \
+                patch.object(adapter._Radio, "draw", lambda radio: found.append(radio.chosen)):
+            text = self.lines(html)
+        return found, " ".join(text)
+
+    def test_boxes_are_ticked_when_the_page_ticks_them(self):
+        for attributes, value in (("name=a", "Off"), ("name=a value=news", "Off"), ("name=a checked", "Yes"),
+                                  ("name=a value=news checked", "Yes"), ("checked", "Yes"), ("", "Off")):
+            with self.subTest(attributes=attributes):
+                self.assertEqual(self.fields(f"<p><input type=checkbox {attributes}> x</p>")[0], [value])
+        self.assertEqual(self.fields("<p><input type=radio name=r><input type=radio name=r checked></p>")[0], [False, True])
+
+    def test_fields_without_a_name_are_drawn(self):
+        self.assertEqual(self.fields("<p><input value=one><textarea>two</textarea><select><option>x<option selected>three</select></p>")[0],
+                         ["one", "two", "three"])
+        found, text = self.fields('<p><input type=password name=p value=secret><input type=hidden value=no>'
+                                  '<input type=submit value=Send><button>Go</button><input type=file></p>')
+        self.assertEqual(found, ["******"])
+        self.assertEqual(" ".join(text.split()), "Send Go")
+        self.assertEqual(self.fields("<p>A</p><textarea rows=90>long</textarea><p>B</p>"), (["long"], "A B"))
+
+    def test_large_textarea_fits_the_page_frame(self):
+        for style in ("@page {size:a6;}", "@page {size:a4; margin:30mm;}"):
+            with self.subTest(style=style):
+                result = self.convert(f"<style>{style}</style><p>Before</p>"
+                                      "<textarea rows=50 cols=120>Memo</textarea><p>After</p>")
+                reader = PdfReader(result["result"]["outputs"]["document"]["path"])
+                fields = [(page, ref.get_object()) for page in reader.pages for ref in page.get("/Annots", [])]
+                self.assertEqual(len(fields), 1)
+                page, field = fields[0]
+                self.assertEqual(field["/V"], "Memo")
+                left, bottom, right, top = field["/Rect"]
+                self.assertLessEqual(page.mediabox.left, left)
+                self.assertLessEqual(page.mediabox.bottom, bottom)
+                self.assertLessEqual(right, page.mediabox.right)
+                self.assertLessEqual(top, page.mediabox.top)
+                text = " ".join(page.extract_text() for page in reader.pages)
+                self.assertIn("Before", text)
+                self.assertIn("After", text)
+
+    def test_generated_names_do_not_collide_with_named_fields(self):
+        result = self.convert("<input value=one><input name=unnamed-field-1 value=two>"
+                              "<textarea name=unnamed-field-2>three</textarea><input value=four>")
+        reader = PdfReader(result["result"]["outputs"]["document"]["path"])
+        self.assertEqual({name: field["/V"] for name, field in reader.get_fields().items()},
+                         {"unnamed-field-3": "one", "unnamed-field-1": "two",
+                          "unnamed-field-2": "three", "unnamed-field-4": "four"})
+
     def test_renderer_exception_restores_the_original_canvas(self):
         original = adapter.xhtml2pdf_reportlab.MarkedCanvas
         with patch.object(adapter.pisa, "CreatePDF", side_effect=RuntimeError("render failed")):

@@ -1,0 +1,15 @@
+capability: document.pdf.bookmarks
+version: 1.0.0
+summary: Build clickable PDF bookmarks from visible headings, nesting smaller headings under larger ones.
+inputs:
+  document: { type: Document, primary: true, description: "PDF with selectable headings and no existing bookmarks" }
+outputs:
+  document: { type: Document, primary: true }
+settings:
+  min_size:
+    type: number
+    minimum: 0
+    maximum: 200
+    default: 0
+    description: "Smallest heading size in points. Use 0 to detect headings larger than the main text."
+deterministic: true

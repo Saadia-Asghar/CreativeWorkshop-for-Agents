@@ -1,0 +1,54 @@
+capability: video.timeline.speed-ramp
+version: 1.0.0
+summary: Ramp a video through fast and slow playback, such as an impact hit, bullet time, a flash in or out, or a custom speed curve.
+inputs:
+  video:
+    type: Video
+    primary: true
+    description: the video to retime
+outputs:
+  video: { type: Video, primary: true, description: "MP4 with the speed ramp, keeping the picture size" }
+settings:
+  preset:
+    type: string
+    enum: [impact, bullet-time, flash-in, flash-out, ramp-up, ramp-down, custom]
+    default: impact
+    description: >-
+      the speed curve. impact runs fast, drops into slow motion on the focus moment, then snaps back;
+      bullet-time eases into deep slow motion around the focus and eases back out; flash-in starts fast
+      and settles to normal speed; flash-out starts at normal speed and races out at the end;
+      ramp-up speeds up across the clip; ramp-down slows down across the clip; custom follows keyframes
+  strength:
+    type: number
+    minimum: 0
+    maximum: 1
+    default: 0.5
+    description: how far preset speeds move away from normal, from 0 (normal speed) to 1 (the full ramp). Custom keyframes set their own speeds.
+  focus:
+    type: number
+    minimum: 0
+    maximum: 1
+    default: 0.5
+    description: where the hero moment sits, as a share of the clip from 0 to 1; used by impact and bullet-time
+  easing:
+    type: string
+    enum: [linear, ease-in, ease-out, ease-in-out]
+    description: how the speed glides between points; omitted uses each preset's own timing, and custom uses ease-in-out
+  keyframes:
+    type: array
+    default: []
+    description: >-
+      custom only. A list of 2 to 32 points, or that list as JSON text. Each point has t (seconds from
+      the start of the clip) and speed (0.1 to 8, where 1 is normal, 0.5 is half speed and 2 is double).
+      Times must increase and stay inside the clip. Speed glides between points and holds before the
+      first and after the last.
+  fps:
+    type: number
+    minimum: 1
+    maximum: 120
+    description: frames per second of the output; omitted keeps the source rate, or 30 when that rate cannot be read
+  preserve_audio:
+    type: boolean
+    default: true
+    description: keep the first sound track, retimed with the picture and with its pitch unchanged; a silent video stays silent
+deterministic: true

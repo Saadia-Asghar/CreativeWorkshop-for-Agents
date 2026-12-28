@@ -29,7 +29,8 @@ def _read(path):
             if im.mode in ("P", "PA") or "transparency" in im.info:
                 im = im.convert("RGBA" if im.has_transparency_data else "RGB")
             return np.asarray(im), True
-    return io.imread(path), False
+    arr = io.imread(path)
+    return (arr[0] if arr.ndim == 4 else arr), False     # every GIF comes as a stack of frames, even with one
 
 
 def _load_rgb(path):

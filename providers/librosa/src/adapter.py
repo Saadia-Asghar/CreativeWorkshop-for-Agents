@@ -1,18 +1,38 @@
 """librosa provider: speaks provider-protocol@1 for musical beat, tempo, and pitch analysis."""
 import json
 import os
+import subprocess
 import sys
+import tempfile
 
 os.environ.setdefault("NUMBA_CACHE_DIR", os.path.join(sys.prefix, "numba-cache"))
 
+import imageio_ffmpeg
 import librosa
 import numpy as np
+import soundfile
 
 PROVIDER = "librosa"
 
 
+def _load(inp, out_dir):
+    """The sound as mono at its own rate. Formats libsndfile can't open, such as M4A, AAC and WMA, go through ffmpeg first."""
+    try:
+        return librosa.load(inp, sr=None, mono=True)
+    except soundfile.LibsndfileError:
+        pass
+    with tempfile.TemporaryDirectory(dir=out_dir) as work:
+        wav = os.path.join(work, "sound.wav")
+        proc = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-nostdin", "-i", inp,
+                               "-map", "0:a:0", "-c:a", "pcm_f32le", wav],
+                              capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if proc.returncode or not os.path.isfile(wav):
+            raise ValueError(f"no sound could be read from this file: {proc.stderr.strip()[-300:]}")
+        return librosa.load(wav, sr=None, mono=True)
+
+
 def analyze_beats(inp, s, out_dir):
-    y, sr = librosa.load(inp, sr=None, mono=True)
+    y, sr = _load(inp, out_dir)
     tempo, beats = librosa.beat.beat_track(y=y, sr=sr, units="time")
     onsets = librosa.onset.onset_detect(y=y, sr=sr, units="time")
     bpm = float(np.asarray(tempo).reshape(-1)[0]) if np.asarray(tempo).size else 0.0
@@ -31,7 +51,7 @@ def analyze_beats(inp, s, out_dir):
 
 
 def analyze_tempo(inp, s, out_dir):
-    y, sr = librosa.load(inp, sr=None, mono=True)
+    y, sr = _load(inp, out_dir)
     onset_envelope = librosa.onset.onset_strength(y=y, sr=sr)
     # With no onsets librosa still returns its prior (about 120 BPM), so report 0 like beat tracking does.
     bpm = 0.0
@@ -47,7 +67,7 @@ def analyze_tempo(inp, s, out_dir):
 def analyze_pitch(inp, s, out_dir):
     fmin = float(s.get("min_hz", 65))
     fmax = float(s.get("max_hz", 2093))
-    y, sr = librosa.load(inp, sr=None, mono=True)
+    y, sr = _load(inp, out_dir)
     # pyin needs one period of fmin to fit in a frame; 2048 is too short at 192 kHz.
     frame_length = max(2048, 2 ** int(np.ceil(np.log2(sr / fmin + 2))))
     f0, voiced_flag, _ = librosa.pyin(y, fmin=fmin, fmax=fmax, sr=sr, frame_length=frame_length)

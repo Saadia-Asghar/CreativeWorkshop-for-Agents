@@ -1,0 +1,14 @@
+capability: animation.sprite.unpack
+version: 1.0.0
+summary: Extract named PNG frames from a sprite sheet using its JSON atlas, skipping padding and empty cells.
+inputs:
+  image: { type: Image, primary: true, description: "one sprite sheet, with coordinates measured from its top left as displayed" }
+  atlas:
+    type: Data
+    description: >-
+      A JSON list of frames, or an object with that list under atlas, as returned by animation.sprite.pack.
+      Each frame needs a name and integer x, y, w and h in pixels. For example,
+      [{"name":"walk/1.png","x":0,"y":0,"w":12,"h":16}]. Use unique relative names.
+outputs:
+  frames: { type: Archive, primary: true, description: "ZIP of PNGs in atlas order with manifest.json mapping names to files and rectangles" }
+deterministic: true

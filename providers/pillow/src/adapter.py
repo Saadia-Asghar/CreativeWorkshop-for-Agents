@@ -9,8 +9,10 @@ import math
 import os
 import re
 import sys
+import tempfile
 import unicodedata
 import zipfile
+from pathlib import PurePosixPath, PureWindowsPath
 
 import PIL
 from PIL import (
@@ -904,6 +906,14 @@ def composite_grid(image, s):
     return canvas
 
 
+def _write_tile(archive, name, tile, fmt):
+    buf = io.BytesIO()
+    options = _profile_options(tile, fmt)
+    _for_export(tile, fmt).save(buf, fmt.upper(), **options)
+    info = zipfile.ZipInfo(name, date_time=(2020, 1, 1, 0, 0, 0))
+    archive.writestr(info, buf.getvalue())
+
+
 def geometry_slice(image, s, output_dir):
     cols = max(1, int(s.get("columns", 2)))
     rows = max(1, int(s.get("rows", 2)))
@@ -922,13 +932,8 @@ def geometry_slice(image, s, output_dir):
                 x0 = round(c_i * w / cols)
                 x1 = round((c_i + 1) * w / cols)
                 tile = image.crop((x0, y0, x1, y1))
-                buf = io.BytesIO()
-                options = _profile_options(tile, fmt)
-                tile = _for_export(tile, fmt)
-                tile.save(buf, fmt.upper(), **options)
                 name = f"tile_r{r_i + 1}_c{c_i + 1}.{ext}"
-                info = zipfile.ZipInfo(name, date_time=(2020, 1, 1, 0, 0, 0))
-                zf.writestr(info, buf.getvalue())
+                _write_tile(zf, name, tile, fmt)
                 tiles.append({"file": name, "row": r_i + 1, "col": c_i + 1, "width": tile.width, "height": tile.height})
         info = zipfile.ZipInfo("manifest.json", date_time=(2020, 1, 1, 0, 0, 0))
         zf.writestr(info, json.dumps({"columns": cols, "rows": rows, "tiles": tiles}, indent=2).encode("utf-8"))
@@ -1288,6 +1293,74 @@ def sprite_pack(zip_path, s, output_dir):
     return saved
 
 
+def _sprite_filename(name):
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("expected a non-empty frame name")
+    # Keep folders such as walk/1.png and run/1.png distinct on every platform.
+    parts = name.split("/")
+    if any(part in ("", ".", "..") or part.endswith((" ", ".")) or PureWindowsPath(part).is_reserved()
+           or re.search(r'[<>:"\\|?*\x00-\x1f\ud800-\udfff]', part) for part in parts):
+        raise ValueError("use a safe relative frame name with forward slashes")
+    return name if name.lower().endswith(".png") else name + ".png"
+
+
+def _sprite_frames(atlas_path, size):
+    with open(atlas_path, encoding="utf-8-sig") as source:
+        atlas = json.load(source)
+    if isinstance(atlas, dict):
+        atlas = atlas.get("atlas")
+    if not isinstance(atlas, list) or not atlas:
+        raise ValueError("expected a non-empty JSON atlas list")
+    width, height = size
+    frames = []
+    files, folders = {"manifest.json"}, set()
+    pixels = 0
+    for index, entry in enumerate(atlas, 1):
+        if not isinstance(entry, dict):
+            raise ValueError(f"Atlas entry {index}: expected a frame object")
+        name = entry.get("name")
+        try:
+            filename = _sprite_filename(name)
+        except ValueError as exc:
+            raise ValueError(f"Atlas entry {index}: {exc}") from exc
+        label = f"Atlas entry {index} ({name})"
+        if any(type(entry.get(key)) is not int for key in ("x", "y", "w", "h")):
+            raise ValueError(f"{label}: x, y, w and h must be integers")
+        x, y, w, h = (entry[key] for key in ("x", "y", "w", "h"))
+        if x < 0 or y < 0 or w < 1 or h < 1 or x + w > width or y + h > height:
+            raise ValueError(f"{label}: rectangle ({x}, {y}, {w}, {h}) does not fit the {width}x{height} sheet")
+        key = unicodedata.normalize("NFC", filename).casefold()
+        parents = {str(parent) for parent in PurePosixPath(key).parents}
+        if key in files or key in folders or parents & files:
+            raise ValueError(f"{label}: conflicting output name {filename}")
+        files.add(key)
+        folders.update(parents)
+        pixels += w * h
+        if pixels > Image.MAX_IMAGE_PIXELS:
+            raise ValueError(f"{label}: too many pixels across all frames")
+        frames.append({"name": name, "file": filename, "x": x, "y": y, "w": w, "h": h})
+    return frames
+
+
+def sprite_unpack(image, atlas_path, output_dir):
+    frames = _sprite_frames(atlas_path, image.size)
+    out = os.path.join(output_dir, "sprites.zip")
+    # Publish only a complete archive, even if a frame cannot be encoded.
+    with tempfile.TemporaryDirectory(dir=output_dir) as work:
+        staged = os.path.join(work, "sprites.zip")
+        with zipfile.ZipFile(staged, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for frame in frames:
+                x, y = frame["x"], frame["y"]
+                tile = image.crop((x, y, x + frame["w"], y + frame["h"]))
+                _write_tile(archive, frame["file"], tile, "png")
+            manifest = {"frame_count": len(frames), "frames": frames}
+            info = zipfile.ZipInfo("manifest.json", date_time=(2020, 1, 1, 0, 0, 0))
+            archive.writestr(info, json.dumps(manifest, indent=2).encode("utf-8"))
+        os.replace(staged, out)
+    return {"path": out, "format": "zip",
+            "props": {"format": "zip", "frame_count": len(frames), "bytes": os.path.getsize(out)}}
+
+
 def inspect_color_profile(icc_path, output_dir):
     prof = ImageCms.getOpenProfile(icc_path)
     data = {
@@ -1491,6 +1564,7 @@ SPECIAL = (
     "image.animated.assemble",
     "image.animated.color-adjust",
     "animation.sprite.pack",
+    "animation.sprite.unpack",
     "color.profile.inspect",
     "image.analyze.properties",
     "image.analyze.histogram",
@@ -1527,12 +1601,13 @@ def invoke(params):
 
     if capability not in IMAGE_TO_IMAGE and capability not in SPECIAL:
         raise LookupError(capability)
-    single_frame = capability == "image.format.convert" or capability.startswith("image.geometry.")
+    single_frame = (capability in ("image.format.convert", "animation.sprite.unpack")
+                    or capability.startswith("image.geometry."))
     image = _open(params["inputs"]["image"], require_single_frame=single_frame)
     source_format = (image.format or "").lower()
     # The outputs carry no orientation tag, so turn the pixels the way viewers show them.
     image = ImageOps.exif_transpose(image)
-    keeps_depth = capability in KEEPS_16_BIT or (
+    keeps_depth = capability in KEEPS_16_BIT or capability == "animation.sprite.unpack" or (
         capability == "image.format.convert" and settings["format"] in ("png", "tiff")) or (
         capability == "image.geometry.slice" and settings.get("format", "png") == "png")
     if image.info.pop("png_depth_loss", False) and keeps_depth and capability != "image.analyze.properties":
@@ -1543,6 +1618,7 @@ def invoke(params):
         image = image.convert("RGBA" if image.mode == "RGB" else "LA")
     if (image.mode in ("P", "PA", "1") and capability in NEEDS_PIXELS) or (image.mode == "CMYK" and (
             capability in IMAGE_TO_IMAGE and capability != "image.color.convert-profile"
+            or capability == "animation.sprite.unpack"
             or capability == "image.geometry.slice" and settings.get("format", "png") != "jpeg"
             or capability == "image.format.convert" and settings["format"] in ("png", "webp"))):
         image = _to_rgb(image)
@@ -1560,6 +1636,9 @@ def invoke(params):
 
     if capability == "image.geometry.slice":
         return {"outputs": {"archive": geometry_slice(image, settings, output_dir)}}
+
+    if capability == "animation.sprite.unpack":
+        return {"outputs": {"frames": sprite_unpack(image, params["inputs"]["atlas"]["path"], output_dir)}}
 
     if capability == "image.web.icon-set":
         return {"outputs": {"archive": web_icon_set(image, settings, output_dir)}}

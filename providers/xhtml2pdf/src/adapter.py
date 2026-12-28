@@ -2,6 +2,7 @@
 import base64
 import importlib.metadata
 import io
+import itertools
 import json
 import logging
 import os
@@ -15,13 +16,24 @@ from urllib.parse import urlsplit
 from PIL import Image
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfgen import textobject
+from reportlab.platypus.flowables import Flowable
 from xhtml2pdf import context, files, parser, pisa, tags, xhtml2pdf_reportlab
 from xhtml2pdf.config.resources import ResourceAccessPolicy
+from xhtml2pdf.default import DEFAULT_CSS
 from xhtml2pdf.util import getSize
 
 logging.getLogger("xhtml2pdf").setLevel(logging.ERROR)
 
 PROVIDER = "xhtml2pdf"
+
+# The renderer knows the elements of HTML 4. It ran later ones together in one line, and printed what a page hides.
+CSS = DEFAULT_CSS + """
+article, aside, details, dialog, figcaption, figure, footer, header, hgroup, legend, main, nav, search, section, summary {
+    display: block;
+}
+figure { margin: 1em 0; }
+[hidden], template, datalist { display: none; }
+"""
 
 
 # xhtml2pdf selects its printed-page canvas internally. Limit the override to one build.
@@ -198,6 +210,98 @@ def _svg_tag(undrawn):
     return InlineSvg
 
 
+class _Radio(Flowable):
+    def __init__(self, chosen):
+        super().__init__()
+        self.width = self.height = 10
+        self.chosen = chosen
+
+    def draw(self):
+        self.canv.circle(5, 5, 4.5)
+        if self.chosen:
+            self.canv.circle(5, 5, 2.5, fill=1)
+
+
+class _TextareaField(xhtml2pdf_reportlab.PmlInput):
+    def __init__(self, name, rows, cols, value, line_height):
+        self.requested_width = max(1, cols) * 5
+        self.requested_height = max(1, rows) * 15
+        self.line_height = line_height
+        super().__init__(name, width=self.requested_width, height=self.requested_height,
+                         default=value, multiline=int(rows > 1))
+
+    def wrap(self, available_width, available_height):
+        frame = getattr(self, "_frame", None)
+        if frame is None:
+            frame = getattr(getattr(self.canv, "_doctemplate", None), "frame", None)
+        # Leave room for the paragraph that holds the inline field.
+        if frame:
+            available_width = min(available_width, frame._aW)
+            available_height = max(1, frame._aH - self.line_height)
+        self.width = min(self.requested_width, available_width)
+        self.height = min(self.requested_height, available_height)
+        return super().wrap(available_width, available_height)
+
+
+def _form_tags():
+    """Draws the fields of a form as they are filled in on the page.
+
+    The renderer ticks a checkbox when it has a value, not when it is checked, and skips fields without a name.
+    """
+    numbers = itertools.count(1)
+    reserved = None
+
+    def named(tag):
+        nonlocal reserved
+        if tag.attr.name:
+            return
+        if reserved is None:
+            document = tag.node.ownerDocument
+            reserved = {node.getAttribute("name") for kind in ("input", "textarea", "select")
+                        for node in document.getElementsByTagName(kind)}
+        name = f"unnamed-field-{next(numbers)}"
+        while name in reserved:
+            name = f"unnamed-field-{next(numbers)}"
+        tag.attr["name"] = name
+
+    class Input(tags.pisaTagINPUT):
+        def end(self, c):
+            kind = self.node.getAttribute("type").strip().lower()
+            if kind in ("submit", "button", "reset"):
+                c.addFrag(f" {self.node.getAttribute('value')} ")
+                return
+            if kind in ("file", "image") or kind == "hidden" and not self.attr.name:
+                return
+            checked = self.node.hasAttribute("checked")
+            if kind == "radio":
+                c.addPara()
+                c.addStory(_Radio(checked))
+                c.addPara()
+                return
+            if kind == "checkbox":
+                self.attr["value"] = "Yes" if checked else ""
+            elif kind == "password":
+                self.attr["value"] = "*" * len(self.node.getAttribute("value"))
+            named(self)
+            super().end(c)
+
+    class TextArea(tags.pisaTagTEXTAREA):
+        def end(self, c):
+            named(self)
+            super().end(c)
+
+        def _render(self, c, attr):
+            c.addStory(_TextareaField(attr.name, int(attr.rows), int(attr.cols), tags.nodeText(self.node),
+                                      max(15, c.frag.fontSize)))
+
+    class Select(tags.pisaTagSELECT):
+        def end(self, c):
+            named(self)
+            super().end(c)
+
+    return {"pisaTagINPUT": Input, "pisaTagTEXTAREA": TextArea, "pisaTagSELECT": Select}
+
+
 def _undrawn_tag(undrawn):
     """Stands in for elements the renderer skips. It is only created for those the page displays."""
     class Undrawn(tags.pisaTag):
@@ -232,16 +336,20 @@ def html_to_pdf(inp, s, out_dir):
         staged = os.path.join(tmp, "document.pdf")
         with open(staged, "wb") as dst, _RENDER_LOCK:
             original = xhtml2pdf_reportlab.MarkedCanvas
+            form = _form_tags()
+            plain_form = {name: vars(parser)[name] for name in form}
             try:
                 xhtml2pdf_reportlab.MarkedCanvas = _checked_canvas(missing)
                 context.getFile = _checked_files(unloaded)
                 parser.pisaTagSVG = _svg_tag(undrawn)
+                vars(parser).update(form)
                 parser.pisaTagOBJECT = parser.pisaTagEMBED = _undrawn_tag(undrawn)
                 policy = ResourceAccessPolicy(allow_remote=False, base_dir=None)
-                status = pisa.CreatePDF(html_text, dest=dst, encoding=enc, resource_policy=policy)
+                status = pisa.CreatePDF(html_text, dest=dst, encoding=enc, resource_policy=policy, default_css=CSS)
             finally:
                 xhtml2pdf_reportlab.MarkedCanvas = original
                 context.getFile = files.getFile
+                vars(parser).update(plain_form)
                 for name in ("pisaTagSVG", "pisaTagOBJECT", "pisaTagEMBED"):
                     vars(parser).pop(name, None)
         if status.err:

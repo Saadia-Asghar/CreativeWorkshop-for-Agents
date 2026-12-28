@@ -39,6 +39,48 @@ class Pypdfium2Tests(unittest.TestCase):
                 }})[0]
                 self.assertEqual(response["error"]["data"]["code"], "provider.failed")
 
+    def text_of(self, page, crop=b""):
+        source = os.path.join(self.tmp, "page.pdf")
+        objects = [
+            b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Count 1/Kids[3 0 R]>>",
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 200]" + crop + b"/Contents 4 0 R/Resources<</Font<</F 5 0 R>>>>>>",
+            b"<</Length %d>>stream\n%s\nendstream" % (len(page), page),
+            b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"]
+        with open(source, "wb") as f:
+            f.write(b"%PDF-1.7\n" + b"".join(b"%d 0 obj\n%s\nendobj\n" % item for item in enumerate(objects, 1))
+                    + b"trailer<</Root 1 0 R/Size 6>>\n%%EOF")
+        out = self.call({"method": "invoke", "params": {
+            "capability": "document.extract.text@1", "settings": {},
+            "inputs": {"document": {"path": source, "format": "pdf"}}, "output_dir": self.tmp}})[0]
+        with open(out["result"]["outputs"]["text"]["path"], encoding="utf-8") as f:
+            return f.read().strip()
+
+    def test_table_cells_do_not_run_together(self):
+        def row(y, first, second, third):       # as other tools write a table: one text block for each cell
+            return b"".join(b"BT /F 10 Tf %d %d Td (%s) Tj ET\n" % (x, y, cell) for x, cell in ((20, first), (150, second), (250, third)))
+
+        text = self.text_of(row(150, b"Name", b"Qty", b"Price") + row(121, b"Tea & milk", b"2", b"3.50")
+                            + row(125, b"Long cell with", b"", b"").replace(b"125 Td", b"98 Td") + row(80, b"A", b"B", b"C"))
+        for cells in ("Name Qty Price", "Tea & milk 2 3.50", "A B C"):
+            self.assertIn(cells, " ".join(text.split()))
+
+    def test_a_lowered_letter_does_not_split_its_word(self):
+        self.assertEqual(self.text_of(b"BT /F 12 Tf 20 100 Td (a T) Tj -2.6 Ts (E) Tj 0 Ts (X b) Tj ET"), "a TEX b")
+
+    def test_clipped_text_does_not_stop_table_cell_repair(self):
+        rows = b"".join(b"BT /F 10 Tf %d %d Td (%s) Tj ET\n" % block for block in (
+            (-200, 180, b"Outside"), (20, 150, b"Name"), (150, 150, b"Qty"), (250, 150, b"Price"),
+            (20, 121, b"Tea & milk"), (150, 121, b"2"), (250, 121, b"3.50"), (20, 98, b"Long cell with"),
+            (20, 80, b"A"), (150, 80, b"B"), (250, 80, b"C"),
+        ))
+        for crop, title, price in ((b"", "Name Qty Price", "3.50"), (b"/CropBox[0 0 253 200]", "Name Qty P", "3")):
+            with self.subTest(crop=crop):
+                text = " ".join(self.text_of(rows, crop).split())
+                self.assertIn(title, text)
+                self.assertIn(f"Tea & milk 2 {price} Long cell", text)
+                self.assertTrue(text.endswith("A B C"))
+                self.assertNotIn("Outside", text)
+
     def test_render_shows_filled_form_values(self):
         # A one-page form whose only visible content is the field's appearance: a black box.
         source = os.path.join(self.tmp, "form.pdf")

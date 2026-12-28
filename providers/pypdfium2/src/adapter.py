@@ -1,12 +1,15 @@
 """pypdfium2 provider: speaks provider-protocol@1 for PDF text extraction and page rendering."""
 import json
 import os
+import re
 import sys
 
 from PIL import Image
 import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
 
 PROVIDER = "pypdfium2"
+NONSPACE = re.compile(r"\S")
 
 
 def _parse_pages(spec, total):
@@ -37,6 +40,53 @@ def _clean(text):
     return text.replace("\r\n", "\n").replace("\x02", "-\n").strip()
 
 
+def _page_text(textpage):
+    """The text on a page, with a space between table cells. PDFium leaves it out when text is read by area.
+
+    Read as a whole the text has a break there, but also inside words with a raised or lowered letter, so the gap decides.
+    """
+    text = textpage.get_text_bounded()
+    if not text:
+        return ""
+    full = textpage.get_text_range().replace("\ufffe", "\x02")
+    if full == text:
+        return _clean(text)
+    # The index API refers to UTF-16 code units.
+    if not full.isascii() and len(full.encode("utf-16-le")) != 2 * len(full):
+        return _clean(text)
+
+    visible = "".join(text.split())
+    drawn = list(NONSPACE.finditer(full))
+    if visible != "".join(full.split()):
+        # Bounded extraction omits glyphs entirely outside the page or crop box.
+        left, bottom, right, top = textpage.page.get_bbox()
+        visible_glyphs = []
+        for match in drawn:
+            index = pdfium_c.FPDFText_GetCharIndexFromTextIndex(textpage, match.start())
+            if index >= 0:
+                x0, y0, x1, y1 = textpage.get_charbox(index)
+                if x1 >= left and x0 <= right and y1 >= bottom and y0 <= top:
+                    visible_glyphs.append(match)
+        drawn = visible_glyphs
+        if visible != "".join(match.group() for match in drawn):
+            return _clean(text)
+
+    places = [match.start() for match in NONSPACE.finditer(text)]
+    parts, start = [], 0
+    for n in range(1, len(places)):
+        before, after = drawn[n - 1].start(), drawn[n].start()
+        if places[n] == places[n - 1] + 1 and after > before + 1 and full[before + 1:after].isspace():
+            before = pdfium_c.FPDFText_GetCharIndexFromTextIndex(textpage, before)
+            after = pdfium_c.FPDFText_GetCharIndexFromTextIndex(textpage, after)
+            if before < 0 or after < 0:
+                continue
+            _, low, right, high = textpage.get_charbox(before, loose=True)
+            if textpage.get_charbox(after, loose=True)[0] - right > (high - low) / 2:
+                parts.append(text[start:places[n]])
+                start = places[n]
+    return _clean(" ".join([*parts, text[start:]]))
+
+
 def extract_text(inp, s, out_dir):
     pdf = _open(inp)
     try:
@@ -47,7 +97,7 @@ def extract_text(inp, s, out_dir):
             page = pdf[idx]
             tp = page.get_textpage()
             try:
-                chunks.append(_clean(tp.get_text_bounded()))
+                chunks.append(_page_text(tp))
             finally:
                 tp.close()
                 page.close()

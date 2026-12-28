@@ -70,12 +70,15 @@ selected_for:
 - video.frames.contact-sheet
 - video.frames.extract
 - video.frames.thumbnail
+- video.frames.to-sprite-sheet
 - video.stabilize.deshake
 - video.subtitle.add-track
 - video.subtitle.burn-in
 - video.subtitle.convert
 - video.timeline.apply-edit-blueprint
 - video.timeline.change-speed
+- video.timeline.loop
+- video.timeline.speed-ramp
 - video.timeline.concat
 - video.timeline.cut-out
 - video.timeline.split
@@ -86,7 +89,6 @@ selected_for:
 - video.transform.scale
 - video.transition.crossfade
 could_add:
-- video.frames.to-sprite-sheet
 - video.subtitle.generate
 notes: '3d-animation: Already chosen elsewhere; untile/tile filters split and build grid sprite sheets
   | audio: Cross-domain anchor; one binary covers format, edit, mix, master, classic restore, effects,

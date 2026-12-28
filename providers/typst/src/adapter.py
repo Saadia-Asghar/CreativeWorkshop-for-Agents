@@ -1,11 +1,41 @@
 """Typst provider: speaks provider-protocol@1 for fast markup & template typesetting to PDF."""
 import json
 import os
+import re
 import sys
+import unicodedata
 
 import typst
 
 PROVIDER = "typst"
+
+
+# code, formulas, comments, links, commands, settings and labels: in Latin letters, whatever the text is in
+MARKUP = re.compile(r"""(`{3,}).*?(?:\1|\Z)|`[^`]*`|\$[^$]*\$|(?<!:)//[^\n]*|/\*.*?(?:\*/|\Z)|https?://[^\s"\])]+"""
+                    r"""|#[\w.-]+|(?<![\w-])[a-z-]+:(?:\s*"[^"\n]*")?|[<@][\w:-]+>?""", re.DOTALL | re.ASCII)
+
+
+def _reads_right(char):
+    return unicodedata.bidirectional(char) in ("R", "AL")
+
+
+def _language(text):
+    """The language of text that is mostly written from right to left, or nothing. Typst lays out a page by it."""
+    right = [char for char in text if _reads_right(char)]
+    if len(right) <= sum(unicodedata.bidirectional(char) == "L" for char in text):
+        return ""
+
+    def share(letters):
+        return sum(char in letters for char in right) / len(right)
+
+    if sum("\u0590" <= char <= "\u05ff" for char in right) * 2 > len(right):
+        return "he"
+    # one borrowed word does not change the language
+    return "ur" if share("ٹڈڑںھہے") > 0.05 else "fa" if share("پچژگکی") > 0.05 else "ar"
+
+
+def _set_language(code):
+    return f'#set text(lang: "{code}")\n' if code else ""
 
 
 def typeset(inp, s, out_dir):
@@ -13,7 +43,7 @@ def typeset(inp, s, out_dir):
     paper = s.get("paper", "a4")
     with open(inp, encoding="utf-8-sig") as f:
         body = f.read()
-    preamble = f'#set page(paper: "{paper}", margin: {margin}mm)\n#set text(size: 11pt)\n\n'
+    preamble = f'#set page(paper: "{paper}", margin: {margin}mm)\n#set text(size: 11pt)\n{_set_language(_language(MARKUP.sub(" ", body)))}\n'
     src_path = os.path.join(out_dir, "source.typ")
     with open(src_path, "w", encoding="utf-8") as f:
         f.write(preamble + body)
@@ -43,7 +73,7 @@ def from_template(inp, s, out_dir):
         return f'#sys.inputs.at("{key}")'
 
     title = text(data.get("title") or fallback_title)
-    subtitle = data.get("subtitle")
+    subtitle = text(data["subtitle"]) if data.get("subtitle") else ""
 
     def table(columns, body):
         return f"#table(columns: {columns}, inset: 6pt, stroke: 0.5pt + luma(200),\n{body}\n)"
@@ -67,11 +97,16 @@ def from_template(inp, s, out_dir):
     else:
         page = '#set page(paper: "a4", margin: 20mm)'
 
+    language = _language("".join(inputs.values()))
+    if language:        # else a phone number such as 0300 1234567 is turned around
+        inputs = {k: v if any(map(_reads_right, v)) else f"\u2066{v}\u2069" for k, v in inputs.items()}
+
     markup = (
         f"{page}\n"
         "#set text(size: 11pt)\n"
+        f"{_set_language(language)}"
         f"= {title}\n"
-        + (f"_{text(subtitle)}_\n\n" if subtitle else "\n")
+        + (f"_{subtitle}_\n\n" if subtitle else "\n")
         + body + "\n"
     )
     src_path = os.path.join(out_dir, "template.typ")

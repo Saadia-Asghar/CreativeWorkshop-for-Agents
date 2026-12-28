@@ -287,7 +287,7 @@ def _compose(outer, inner):
     return (a * g + c * h, b * g + d * h, a * i + c * j, b * i + d * j, a * k + c * l + e, b * k + d * l + f)
 
 
-# Presentation settings that can extend a shape beyond its geometry.
+# Presentation settings that decide where a shape paints, and whether it does.
 _STYLE = {"font-size": 16.0, "stroke": "none", "stroke-width": 1.0, "stroke-linejoin": "miter", "stroke-linecap": "butt",
           "stroke-miterlimit": 4.0, "stroke-dasharray": "none", "vector-effect": "none", "filter": "none",
           "marker-start": "none", "marker-mid": "none", "marker-end": "none", "overflow": "hidden"}
@@ -296,6 +296,12 @@ _UNITS = {"": 1.0, "px": 1.0, "pt": 96 / 72, "pc": 16.0, "in": 96.0, "cm": 96 / 
 _STYLE.update({"text-anchor": "start", "letter-spacing": "0", "word-spacing": "0", "text-transform": "none", "direction": "ltr",
                "writing-mode": "horizontal-tb", "dominant-baseline": "auto", "alignment-baseline": "auto", "baseline-shift": "0",
                "white-space": "normal"})
+_STYLE.update({"fill": "black", "fill-opacity": "1", "stroke-opacity": "1", "visibility": "visible"})
+# Settings that children do not take over. The last ones exist in CSS only, or mean something else as an attribute.
+_SIZES = {"x", "y", "width", "height", "cx", "cy", "r", "rx", "ry", "x1", "y1", "x2", "y2"}
+_CSS_ONLY = {"transform", "translate", "rotate", "scale", "d"}
+_ALONE = {"display", "opacity", "clip-path", "mask", "transform-origin", "transform-box", *_SIZES, *_CSS_ONLY}
+_ATTRIBUTES = {*_STYLE, *_ALONE} - _CSS_ONLY
 _FONT_SIZES = {"xx-small": 0.6, "x-small": 0.75, "small": 0.89, "medium": 1.0, "large": 1.2, "x-large": 1.5, "xx-large": 2.0,
                "xxx-large": 3.0}
 
@@ -326,7 +332,8 @@ def _declared(css):
         name, _, value = item.partition(":")
         value, bang, _ = value.partition("!")
         name, value = name.strip().lower(), value.strip()
-        if name not in ("filter", "marker", "marker-start", "marker-mid", "marker-end") or "(" not in value:  # a URL fragment is a case-sensitive id
+        # the fragment of a URL is a case-sensitive id, and path data has its own capitals
+        if name not in ("filter", "marker", "marker-start", "marker-mid", "marker-end", "clip-path", "mask", "d") or "(" not in value:
             value = value.lower()
         if name in _LEAST and value not in ("initial", "inherit", "unset", "revert", "revert-layer"):
             size = _length(value)
@@ -334,13 +341,13 @@ def _declared(css):
                 continue
         # "marker" is a CSS shorthand for all three; as an XML attribute it means nothing
         for key in ("marker-start", "marker-mid", "marker-end") if name == "marker" else (name,):
-            if key in _STYLE and value:
+            if (key in _STYLE or key in _ALONE) and value:
                 (important if bang else plain)[key] = value
     return plain, important
 
 
 def _style_rules(root, media):
-    """The CSS rules about strokes and filters as (strength, selector, settings), listed under the last #id, .class or tag they ask for."""
+    """The CSS rules about these settings as (strength, selector, settings), listed under the last #id, .class or tag they ask for."""
     rules, order = {}, itertools.count()
     for elem in filter(_is_style, root.iter()):
         css = _uncomment(elem.text or "").replace("<!--", "").replace("-->", "")
@@ -381,7 +388,7 @@ def _own_style(elem, rules, parents):
     """The presentation settings on this element itself. Attributes give way to CSS rules, those to inline style, and all to !important."""
     keys = {"*", elem.tag.split("}")[-1], f"#{elem.get('id')}", *(f".{name}" for name in (elem.get("class") or "").split())}
     matching = sorted(rule for key in keys for rule in rules.get(key, ()) if _matches(elem, rule[1], parents))
-    layers = [_declared(";".join(f"{name}:{elem.get(name)}" for name in _STYLE if elem.get(name))),
+    layers = [_declared(";".join(f"{name}:{elem.get(name)}" for name in _ATTRIBUTES if elem.get(name))),
               *(settings for _, _, settings in matching), _declared(elem.get("style") or "")]
     own = {}
     for layer in (*(plain for plain, _ in layers), *(important for _, important in layers)):
@@ -408,7 +415,9 @@ def _inherit(parent, own):
     if not own and parent["vector-effect"] == parent["filter"] == "none":
         return parent
     style = {**parent, "vector-effect": "none", "filter": "none"}
-    for name, value in sorted(own.items()):  # font-size comes first: widths in em need it
+    for name, value in sorted(own.items()):  # font-size comes before stroke-width, which can be in em
+        if name in _ALONE:
+            continue
         if value == "initial":
             style[name] = _STYLE[name]
         elif name == "filter" and value == "inherit":
@@ -422,6 +431,7 @@ def _inherit(parent, own):
 
 _NON_RENDERED = {"defs", "symbol", "clippath", "mask", "pattern", "marker", "lineargradient",
                  "radialgradient", "filter"}
+_CROP_SHAPES = {"path", "line", "polyline", "polygon", "rect", "circle", "ellipse"}
 _MAX_USES = 50_000
 
 
@@ -438,18 +448,6 @@ def _fit(box, align, width, height):
         sx = sy = max(sx, sy) if "slice" in align else min(sx, sy)
     x, y = (0.0 if f"{axis}Min" in align else 1.0 if f"{axis}Max" in align else 0.5 for axis in ("x", "Y"))
     return (sx, 0.0, 0.0, sy, (width - box[2] * sx) * x - box[0] * sx, (height - box[3] * sy) * y - box[1] * sy)
-
-
-def _symbol_fit(symbol, use, canvas):
-    """How a symbol's viewBox is scaled and aligned inside the <use> that draws it."""
-    box = _view_box(symbol)
-    if not box:
-        return (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
-    size = []
-    for name, full in zip(("width", "height"), canvas):
-        value = use.get(name) or symbol.get(name) or "100%"
-        size.append(full * _f(value) / 100 if value.strip().endswith("%") else _f(value))
-    return _fit(box, symbol.get("preserveAspectRatio"), *size)
 
 
 def _vertices(outline):
@@ -525,15 +523,233 @@ def _marker_matrix(marker, role, x, y, angle, stroke_width, em):
 def _canvas(root):
     """The size percentages refer to: the viewBox, else the width and height."""
     box = [float(n) for n in _NUM_RE.findall(root.get("viewBox") or "")]
-    return box[2:] if len(box) == 4 else (_f(root.get("width"), 100.0), _f(root.get("height"), 100.0))
+    return box[2:] if len(box) == 4 else tuple(_length(root.get(name) or "") or 100.0 for name in ("width", "height"))
+
+
+def _ids(root):
+    """Elements by id. Browsers take the first one when an id repeats."""
+    return {elem.get("id"): elem for elem in reversed(list(root.iter())) if elem.get("id")}
+
+
+def _known_size(root):
+    """Whether the file says how large its canvas is. If not, that depends on where it is shown."""
+    return _view_box(root) is not None or all(_length(root.get(name) or "") and "%" not in root.get(name) for name in ("width", "height"))
 
 
 _IDENTITY = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+_URL = re.compile(r"""url\(\s*['"]?#([^'")\s]+)['"]?\s*\)""", re.I)
+_LIVELY = re.compile(r"<(?:\w+:)?(?:animate|set|script)|@keyframes|\son[a-z]+\s*=", re.I)
+_REACTS = re.compile(r":(?:hover|focus|active|target)")
+_UNKNOWN_SIZE = re.compile(r"[a-z-]+\(|\d(?:ex|ch|ic|lh|rlh|cap|[sld]?v(?:w|h|i|b|min|max))$")
 
 
-def _walk(root, media, fixed):
-    """Shapes and filter regions in drawing order, including each instance drawn through <use>."""
-    ids, canvas, uses = {e.get("id"): e for e in root.iter() if e.get("id")}, _canvas(root), itertools.count(1)
+def _plain_css(root):
+    """Whether _style_rules reads all of the CSS. If not, a rule it skips may show what another one hides."""
+    copies = any(elem.tag.split("}")[-1] == "use" for elem in root.iter())
+    for elem in filter(_is_style, root.iter()):
+        if elem.get("media", "all") != "all" or elem.get("type", "text/css") != "text/css" or elem.tag[:-5] != root.tag[:-3]:
+            return False
+        css = _uncomment(elem.text or "").replace("<!--", "").replace("-->", "")
+        css = re.sub(r"@[\w-]*keyframes[^{}@]*\{(?:[^{}]*\{[^{}]*\})*[^{}]*\}|@font-face[^{}@]*\{[^{}]*\}|@(?:charset|namespace)[^;{}@]*;", "", css)
+        for rule in css.split("}"):
+            for selector in rule.partition("{")[0].split(","):
+                parts = selector.replace(">", " > ").split()
+                # In a copy that <use> makes, the parents that a selector asks for are other ones.
+                if len(parts) > 1 and copies or not all(re.fullmatch(r"(?:\*|[A-Za-z][\w-]*)?(?:[.#][A-Za-z_][\w-]*)*|>", part) for part in parts):
+                    return False
+    return True
+
+
+def _still(root, svg_text):
+    """Whether what is hidden or clipped now stays that way, and every url(#id) means one thing."""
+    ids = [elem.get("id") for elem in root.iter() if elem.get("id")]
+    return _plain_css(root) and not _LIVELY.search(svg_text) and len(ids) == len(set(ids))
+
+
+class _BadCss(Exception):
+    """Browsers skip this declaration, so what stands underneath it counts."""
+
+
+def _gone(opacity):
+    return bool(re.fullmatch(rf"{_NUM_RE.pattern}%?", opacity)) and float(opacity.rstrip("%")) <= 0
+
+
+def _clear(paint, opacity="1"):
+    """Whether a fill or stroke leaves nothing to see."""
+    alpha = re.fullmatch(r"#[0-9a-f]{3}([0-9a-f])|#[0-9a-f]{6}([0-9a-f]{2})|(?:rgb|hsl)a?\((?:[^,]*,){3}([^,]*)\)"
+                         r"|(?:rgb|hsl)a?\([^/]*/([^/]*)\)", paint)
+    return paint in ("none", "transparent") or _gone(opacity) or bool(alpha) and _gone("".join(filter(None, alpha.groups())).strip())
+
+
+_DROP_SHADOW = re.compile(r"\bdrop-shadow\(((?:[^()]|\([^()]*\))*)\)", re.I)
+
+
+def _shadow_offsets(value, em):
+    """Read the offsets and blur of CSS shadows. An unknown filter chain needs the original viewport."""
+    if not re.search(r"\bdrop-shadow\(", value, re.I):
+        return ()
+    if re.search(r"\b(?:blur|drop-shadow)\(", _DROP_SHADOW.sub("", value), re.I):
+        return None
+    shadows = []
+    for shadow in _DROP_SHADOW.finditer(value):
+        if re.search(r"\b(?:var|env|calc|min|max|clamp)\(", shadow[1], re.I):
+            return None
+        parts = re.findall(r"[\w-]+\([^()]*\)|[^\s()]+", shadow[1].lower())
+        offsets = [_length(part, em) for part in parts]
+        dimensions = [offset for offset in offsets if offset is not None]
+        if not 2 <= len(dimensions) <= 3 or len(parts) - len(dimensions) > 1 or not all(map(math.isfinite, dimensions)):
+            return None
+        dx, dy, blur = (dimensions + [0])[:3]
+        if blur < 0:
+            return None
+        shadows.append((dx, dy, blur))
+    return shadows
+
+
+def _angle(text):
+    found = re.fullmatch(rf"({_NUM_RE.pattern})(deg|rad|grad|turn)?", text)
+    if not found or not found[2] and float(found[1]) or not math.isfinite(float(found[1])):
+        raise _BadCss
+    return float(found[1]) * {None: 1.0, "deg": math.pi / 180, "rad": 1.0, "grad": math.pi / 200, "turn": math.tau}[found[2]]
+
+
+def _css_transform(value, canvas, em):
+    """A CSS transform as one matrix, or None if browsers would skip it."""
+    try:
+        return _css_matrix(value, canvas, em)
+    except _BadCss:
+        return None
+
+
+def _css_matrix(value, canvas, em):
+    if re.search(r"\b(?:var|calc|min|max|clamp|env|perspective|matrix3d|rotatex|rotatey|rotate3d)\(", value):
+        raise ValueError(f"this SVG has a transform that cannot be measured here: {value[:80]}. Write it as 2D functions in px and deg")
+
+    def size(text, full):
+        length = _length(text, em, full)
+        if length is None or length and _NUM_RE.fullmatch(text):
+            raise _BadCss
+        return length
+
+    def number(text):
+        if not re.fullmatch(rf"{_NUM_RE.pattern}%?", text):
+            raise _BadCss
+        return _length(text, full=1)
+
+    total = _IDENTITY
+    if value in ("none", "initial", "unset", "revert", "revert-layer"):
+        return total
+    if not re.fullmatch(r"(?:[a-z0-9]+\([^()]*\)\s*)+", value):
+        raise _BadCss
+    for name, listed in re.findall(r"([a-z0-9]+)\(([^()]*)\)", value):
+        args = [arg.strip() for arg in listed.split(",")]
+        if name == "matrix" and len(args) == 6:
+            m = tuple(map(number, args))
+        elif name == "translate" and len(args) <= 2 or name == "translate3d" and len(args) == 3:
+            m = (1.0, 0.0, 0.0, 1.0, size(args[0], canvas[0]), size(args[1], canvas[1]) if len(args) > 1 else 0.0)
+        elif name in ("translatex", "translatey", "translatez") and len(args) == 1:
+            m = (1.0, 0.0, 0.0, 1.0, *(size(args[0], full) if name[-1] == axis else 0.0 for axis, full in zip("xy", canvas)))
+        elif name == "scale" and len(args) <= 2 or name == "scale3d" and len(args) == 3:
+            m = (number(args[0]), 0.0, 0.0, number(args[1] if len(args) > 1 else args[0]), 0.0, 0.0)
+        elif name in ("scalex", "scaley", "scalez") and len(args) == 1:
+            x, y = (number(args[0]) if name[-1] == axis else 1.0 for axis in "xy")
+            m = (x, 0.0, 0.0, y, 0.0, 0.0)
+        elif name in ("rotate", "rotatez") and len(args) == 1:
+            cos, sin = math.cos(_angle(args[0])), math.sin(_angle(args[0]))
+            m = (cos, sin, -sin, cos, 0.0, 0.0)
+        elif name in ("skewx", "skewy") and len(args) == 1 or name == "skew" and len(args) <= 2:
+            across = 0.0 if name == "skewy" else math.tan(_angle(args[0]))
+            down = math.tan(_angle(args[-1])) if name == "skewy" or len(args) == 2 else 0.0
+            m = (1.0, down, across, 1.0, 0.0, 0.0)
+        else:
+            raise _BadCss
+        total = _compose(total, m)
+    return total
+
+
+def _origin(value, box, em, attribute):
+    """The point a transform turns and scales around, inside a reference box (x, y, width, height)."""
+    if "(" in value:
+        raise ValueError(f"this SVG has a transform-origin that cannot be measured here: {value[:80]}. Write it in px")
+    words = value.split()[:2] or ["0", "0"]
+    if len(words) == 2 and (words[0] in ("top", "bottom") or words[1] in ("left", "right")):
+        words.reverse()  # only words can stand in this order, a length cannot
+        if not {*words} <= {"left", "right", "top", "bottom", "center"}:
+            return box[:2]
+    if len(words) == 1:
+        words = ["center", *words] if words[0] in ("top", "bottom") else [*words, "center"]
+    point = []
+    for word, start, full in zip(words, box, box[2:]):
+        length = {"left": 0.0, "top": 0.0, "center": full / 2, "right": full, "bottom": full}.get(word, _length(word, em, full))
+        if length is None or length and not attribute and _NUM_RE.fullmatch(word):
+            return box[:2]  # browsers skip what they cannot read, and CSS lengths need a unit
+        point.append(start + length)
+    return point
+
+
+def _clip(box, other):
+    """The part two boxes share. None stands for no limit."""
+    if box is None or other is None:
+        return other if box is None else box
+    return [max(box[0], other[0]), max(box[1], other[1]), min(box[2], other[2]), min(box[3], other[3])]
+
+
+def _region(pts, matrix):
+    box = _empty_box()
+    _cover(box, pts, matrix)
+    return box
+
+
+def _full(name, canvas):
+    """What 100% stands for: the width, the height, or something between them for a radius."""
+    return math.hypot(*canvas) / math.sqrt(2) if name == "r" else canvas[name in ("y", "height", "cy", "ry", "fy", "y1", "y2")]
+
+
+_SHARES = {  # what counts in units of the canvas, and what it is by default
+    "linearGradient": ("gradientUnits", {"x1": "0%", "y1": "0%", "x2": "100%", "y2": "0%"}),
+    "radialGradient": ("gradientUnits", {"cx": "50%", "cy": "50%", "r": "50%", "fx": "", "fy": ""}),
+    "pattern": ("patternUnits", {"x": "", "y": "", "width": "", "height": ""}),
+    "mask": ("maskUnits", {"x": "-10%", "y": "-10%", "width": "120%", "height": "120%"})}
+
+
+def _pin_shares(root, ids, fixed):
+    """Write down the percentages in gradients, patterns, masks and filters, and in what they draw. They would follow the cropped canvas."""
+    todo, canvas = [(root, False)], _canvas(root)
+
+    def pin(elem, name, value):
+        size = _length(value or "", full=_full(name, canvas))
+        if size is not None and value.strip().endswith("%"):
+            fixed.setdefault(elem, {}).setdefault(name, f"{size:.12g}")
+
+    while todo:
+        elem, inside = todo.pop()
+        tag = elem.tag.split("}")[-1]
+        content = {"mask": "maskContentUnits", "pattern": "patternContentUnits", "clipPath": "clipPathUnits", "filter": "primitiveUnits"}.get(tag, "")
+        if elem.get(content) != "objectBoundingBox" and not (tag == "pattern" and elem.get("viewBox")):
+            # Shapes that are drawn themselves are written down while they are measured, where their view is known.
+            todo.extend((child, inside or bool(content)) for child in elem if child.tag.split("}")[-1] not in ("svg", "symbol", "marker"))
+        if tag in _SHARES:
+            units, defaults = _SHARES[tag]
+            chain = [elem]  # what a gradient or pattern does not say, the one it links to says
+            while tag != "mask" and len(chain) < 99:
+                link = (chain[-1].get("href") or chain[-1].get("{http://www.w3.org/1999/xlink}href") or "").strip()
+                if ids.get(link[1:]) is None or ids[link[1:]] in chain:
+                    break
+                chain.append(ids[link[1:]])
+            if next((item.get(units) for item in chain if item.get(units)), "") == "userSpaceOnUse":
+                for name, default in defaults.items():
+                    pin(elem, name, next((item.get(name) for item in chain if item.get(name)), default))
+        elif inside and (tag.lower() in _CROP_SHAPES or tag in ("image", "use", "foreignObject") or tag.startswith("fe")):
+            for name in _SIZES.intersection(elem.keys()):
+                pin(elem, name, elem.get(name))
+def _walk(root, media, fixed, hide, freeze):
+    """Shapes and filter regions in drawing order, including each instance drawn through <use>, and the box each is clipped to.
+
+    With `hide`, what cannot be seen is left out, and with `freeze`, transforms are written down too. A view is the size that
+    percentages refer to, and where to write them down.
+    """
+    clips, measured, em_of_root = {}, {}, _STYLE["font-size"]
+    ids, uses = _ids(root), itertools.count(1)
     rules, parents = _style_rules(root, media), {child: parent for parent in root.iter() for child in parent}
     own = functools.cache(lambda elem: _own_style(elem, rules, parents))
 
@@ -558,7 +774,169 @@ def _walk(root, media, fixed):
             style["overflow"] = value
         return style
 
-    def markers(outline, matrix, style, drawing):
+    def reader(elem, style, view):
+        """Reads the sizes of an element, and writes down the ones that would follow the cropped canvas."""
+        found, (canvas, pins), tag = own(elem), view, elem.tag.split("}")[-1]
+
+        def get(name, default=0.0):
+            # Browsers do not take these from CSS.
+            raw = (elem if tag in ("svg", "symbol", "mask") or tag == "use" and name in ("width", "height") else found).get(name) or ""
+            if name == "d":
+                css = re.fullmatch(r"""path\(\s*(["'])(.*)\1\s*\)""", raw, re.DOTALL)
+                return css[2] if css else "" if raw == "none" else elem.get("d", "")
+            if _UNKNOWN_SIZE.search(raw):
+                raise ValueError(f"this SVG has a size that cannot be measured here: {name} is {raw[:80]}. Write it in px")
+            value = _length(raw, em_of_root if raw.endswith("rem") else style["font-size"], _full(name, canvas))
+            if value is None:
+                return default
+            attribute = (elem.get(name) or "").strip().lower() == raw.strip().lower()
+            if raw.strip().endswith("%"):
+                pins.setdefault(elem, {})[name if attribute else ("css", name)] = f"{value:.12g}{'' if attribute else 'px'}"
+            return value
+
+        return get
+
+    def extent(elem, matrix, style, drawing, view, box, use=None):
+        """Cover the geometry of an element, seen or not, which is what transform-box: fill-box refers to."""
+        style, get, tag = _inherit(style, own(elem)), reader(elem, style, view), elem.tag.split("}")[-1].lower()
+        if tag == "text" and "".join(elem.itertext()).strip():
+            raise ValueError("this SVG moves text relative to its own size, which depends on the font. "
+                             "Use transform-box: view-box and a transform-origin in px")
+        pts, outline = _shape_points(elem, get)
+        if tag == "path":  # exactly the curve, without its control points
+            axes = (matrix[0], matrix[2]), (matrix[1], matrix[3])
+            pts = [(x, y) for pieces, _ in _path_points(outline)[1] for points, sweep in pieces for x, y, _, _ in _trace(points, sweep, axes)]
+        _cover(box, pts, matrix)
+        link = (elem.get("href") or elem.get("{http://www.w3.org/1999/xlink}href") or "").strip() if tag == "use" else ""
+        target = ids.get(link[1:]) if link not in drawing else None
+        if tag == "symbol" or tag == "svg" and elem is not root:
+            start, fit, view, _ = viewport(elem, use, style, view)
+            matrix = _compose(matrix, _compose(start, fit))
+        for child in elem if target is None else [target]:
+            name = child.tag.split("}")[-1].lower()
+            if own(child).get("display") == "none" or name in _NON_RENDERED and target is None:
+                continue
+            there = _compose(matrix, placed(child, style, _inherit(style, own(child)), drawing | {link}, view))
+            if name == "use":
+                x, y = map(reader(child, style, view), ("x", "y"))
+                there = _compose(there, (1.0, 0.0, 0.0, 1.0, x, y))
+            extent(child, there, style, drawing | {link}, view, box, None if target is None else elem)
+
+    def placed(elem, before, style, drawing, view):
+        """The matrix of an element's own transform, from CSS or else its attribute."""
+        found, (canvas, pins), em = own(elem), view, style["font-size"]
+        moves = []
+        for name in ("translate", "rotate", "scale"):
+            args = found.get(name, "none").split()
+            if args[0] == "z" and len(args) == 2:
+                args = args[1:]
+            if args[0] != "none":
+                moves.append(f"{name}({','.join(args[:1] if name == 'rotate' and len(args) == 1 else args[:2])})")
+        origin, kind = found.get("transform-origin", ""), found.get("transform-box", "view-box")
+        origin = "center" if origin in ("initial", "unset") else origin
+        attribute = (elem.get("transform-origin") or "").strip().lower() == origin
+        if origin and kind == "view-box" and not freeze and (len(origin.split()) < 2 or re.search("%|center|right|bottom", origin)):
+            x, y = _origin(origin, [0.0, 0.0, *canvas], em, attribute)  # for the transforms that an animation sets
+            pins.setdefault(elem, {})[("css", "transform-origin")] = f"{x:.12g}px {y:.12g}px"
+        if not moves and "transform" not in found and not (elem.get("transform") and (origin or kind != "view-box")):
+            return _transform(elem.get("transform"))
+        box, shares = [0.0, 0.0, *canvas], " ".join([*moves, found.get("transform", "")])
+        if kind != "view-box" and ("transform" in found or not elem.get("transform")) and re.fullmatch(r"(?:(?:translate[xyz3d]*\([^%()]*\)|none)\s*)*", shares):
+            kind = "view-box"  # a move by a plain length does not need the box
+        if kind in ("fill-box", "content-box"):
+            key = elem, *canvas, before["font-size"]
+            if key not in measured:  # once each, because nested ones would double the work at every level
+                box = _empty_box()
+                extent(elem, _IDENTITY, before, drawing, (canvas, {}), box)
+                measured[key] = [box[0], box[1], box[2] - box[0], box[3] - box[1]] if box[0] <= box[2] else [0.0] * 4
+            box = measured[key]
+        elif kind != "view-box":
+            raise ValueError(f"this SVG uses transform-box: {kind}, which cannot be measured here. Use fill-box or view-box")
+        matrix = _IDENTITY
+        for move in moves:
+            matrix = _compose(matrix, _css_transform(move, box[2:], em) or _IDENTITY)
+        css = _css_transform(found["transform"], box[2:], em) if "transform" in found else None
+        matrix = _compose(matrix, css or _transform(elem.get("transform")))
+        turned = matrix[:4] != _IDENTITY[:4]
+        if turned:
+            x, y = _origin(origin, box, em, attribute)
+            matrix = _compose(_compose((1.0, 0.0, 0.0, 1.0, x, y), matrix), (1.0, 0.0, 0.0, 1.0, -x, -y))
+        # A share of the canvas would follow the crop. An origin of one word has the middle for the other.
+        relative = turned and origin and (len(origin.split()) < 2 or re.search("%|center|right|bottom", origin))
+        if freeze and kind == "view-box" and (relative or "%" in shares and (css or moves)):
+            pins.setdefault(elem, {}).update({
+                ("css", "transform"): f"matrix({','.join(f'{n:.12g}' for n in matrix)})", ("css", "transform-origin"): "0 0",
+                **{("css", name): "none" for name in ("translate", "rotate", "scale") if name in found}})
+        return matrix
+
+    def home(elem):
+        """The view where an element is defined, which its percentages refer to wherever it is used."""
+        while elem in parents and elem.tag.split("}")[-1] != "svg":
+            elem = parents[elem]
+        return (_canvas(elem), fixed if elem is root and _known_size(root) else {})
+
+    def clip_box(target, drawing):
+        """The box around a <clipPath> in its own coordinates, or None when it takes a font or the clipped shape itself to tell."""
+        name = f"#{target.get('id')}"
+        if target.get("clipPathUnits") == "objectBoundingBox" or own(target).get("display") == "none" or name in drawing:
+            return None
+        drawing, box, view, around = drawing | {name}, _empty_box(), home(target), _inherit(_STYLE, own(target))
+        start = placed(target, _STYLE, around, drawing, view)
+        for child in target:
+            style = _inherit(around, own(child))
+            if own(child).get("display") == "none" or style["visibility"] in ("hidden", "collapse"):
+                continue
+            matrix = _compose(start, placed(child, around, style, drawing, view))
+            if child.tag.split("}")[-1] == "use":
+                x, y = map(reader(child, style, view), ("x", "y"))
+                link = (child.get("href") or child.get("{http://www.w3.org/1999/xlink}href") or "").strip()
+                matrix, child = _compose(matrix, (1.0, 0.0, 0.0, 1.0, x, y)), ids.get(link[1:])
+                if child is None:
+                    continue
+                matrix = _compose(matrix, placed(child, style, style, drawing, view))
+            tag = child.tag.split("}")[-1].lower()
+            if tag in _CROP_SHAPES:
+                _cover(box, _shape_points(child, reader(child, style, view))[0], matrix)
+            elif tag not in ("title", "desc", "metadata", "style"):
+                return None
+        return _clip(box, limits(target, start, drawing))
+
+    def limits(elem, matrix, drawing):
+        """The box that the clip path and the mask of an element leave of it, or None."""
+        limit = None
+        for name in ("clip-path", "mask"):
+            found = _URL.fullmatch(own(elem).get(name, ""))
+            target = ids.get(found[1]) if found else None
+            kind = target.tag.split("}")[-1] if target is not None else ""
+            if (name, kind) == ("clip-path", "clipPath"):
+                if target not in clips or len(drawing) > 1:
+                    clips[target] = clip_box(target, drawing)
+                box = clips[target]
+            elif (name, kind) == ("mask", "mask") and target.get("maskUnits") == "userSpaceOnUse":
+                view = home(target)
+                get, (width, height) = reader(target, _STYLE, view), view[0]
+                x, y = get("x", width * -0.1), get("y", height * -0.1)
+                box = [x, y, x + get("width", width * 1.2), y + get("height", height * 1.2)]
+            else:
+                continue
+            if box is not None:
+                limit = _clip(limit, _region(_box(*box), matrix) if box[0] <= box[2] and box[1] <= box[3] else _empty_box())
+        return limit
+
+    def viewport(elem, use, style, view):
+        """Where a nested <svg> or a <symbol> starts, the matrix and view of its contents, and its size."""
+        size, owners = [], [owner for owner in (use, elem) if owner is not None]
+        for name, full in zip(("width", "height"), view[0]):
+            value = next((value for owner in owners if (value := reader(owner, style, view)(name, None)) is not None), None)
+            if value is None:  # all of the canvas, which the crop changes: write down today's size
+                value = full
+                view[1].setdefault(owners[0], {})[name] = f"{full:.12g}"
+            size.append(value)
+        get, box = reader(elem, style, view), _view_box(elem)
+        start = (1.0, 0.0, 0.0, 1.0, get("x"), get("y")) if elem.tag.split("}")[-1] == "svg" else _IDENTITY
+        return start, _fit(box, elem.get("preserveAspectRatio"), *size) if box else _IDENTITY, (box[2:] if box else size, {}), size
+
+    def markers(outline, matrix, style, drawing, clip):
         refs = {}
         for role in ("start", "mid", "end"):
             found = re.fullmatch(r"""url\(\s*['"]?#([^'")\s]+)['"]?\s*\)""", style[f"marker-{role}"])
@@ -577,51 +955,104 @@ def _walk(root, media, fixed):
             to_vertex, content, width, height = placed
             if context(marker)["overflow"] in ("visible", "auto"):  # nothing is clipped: measure what is drawn
                 for child in marker:
-                    yield from walk(child, _compose(matrix, _compose(to_vertex, content)), context(marker), inside, ())
+                    yield from walk(child, _compose(matrix, _compose(to_vertex, content)), context(marker), inside, (),
+                                    ((width, height), {}), clip)
             else:  # clipped to the marker's viewport, which is never smaller than the paint
-                yield _box(0, 0, width, height), "", _compose(matrix, to_vertex), _STYLE
+                yield _box(0, 0, width, height), "", _compose(matrix, to_vertex), _STYLE, clip
 
-    def walk(elem, matrix, style, drawing, active, use=None):
-        tag = elem.tag.split("}")[-1].lower()
+    def walk(elem, matrix, style, drawing, active, view, clip=None, shown=True, use=None):
+        tag, found = elem.tag.split("}")[-1].lower(), own(elem)
         if tag in _NON_RENDERED and not (tag == "symbol" and use is not None):
             return
+        if hide and elem is not root and found.get("display") == "none":
+            return
+        before, style = style, _inherit(style, found)
+        local = _IDENTITY if elem is root else placed(elem, before, style, drawing, view)
         drawing = drawing | {f"#{elem.get('id')}"}
-        local = _transform(elem.get("transform"))
+        get = reader(elem, style, view)
         if tag == "use":
-            local = _compose(local, (1.0, 0.0, 0.0, 1.0, _f(elem.get("x")), _f(elem.get("y"))))
-        elif tag == "symbol":
-            local = _compose(local, _symbol_fit(elem, use, canvas))
+            local = _compose(local, (1.0, 0.0, 0.0, 1.0, get("x"), get("y")))
+        # Renderers disagree on where a clip path or mask of these goes, so they stay unclipped.
+        cut = tag in ("svg", "symbol") and ("clip-path" in found or "mask" in found)
+        if hide and elem is not root:
+            shown = shown and not _gone(found.get("opacity", "1"))
+            clip = clip if cut else _clip(clip, limits(elem, _compose(matrix, local), frozenset()))
+        room = clip  # of a filter, which paints on top of what the viewport clips
+        if tag == "symbol" or tag == "svg" and elem is not root:
+            start, fit, inside, size = viewport(elem, use, style, view)
+            local = _compose(local, start)
+            if hide and not cut and found.get("overflow", "hidden") not in ("visible", "auto"):
+                clip = _clip(clip, _region(_box(0, 0, *size), _compose(matrix, local)))
+            local, view = _compose(local, fit), inside
         matrix = _compose(matrix, local)
-        style = _inherit(style, own(elem))
 
         # A filter measures the geometry in its own coordinates, before its rotation or scale.
         # Keep an independent box for every instance, even when two uses share the same XML.
         active = [(box, _compose(relative, local)) for box, relative in active]
         regions = [(flt, _empty_box()) for flt in filters(style["filter"])]
         active.extend((box, _IDENTITY) for _, box in regions)
-        pts, outline = _shape_points(elem)
+        pts, outline = _shape_points(elem, get)
         if tag == "text":
-            pts = _text_points(elem, style, own, parents, ids, canvas, fixed)
+            pts = _text_points(elem, style, own, parents, ids, *view)
         for box, relative in active:
             _cover(box, pts, relative)
-        yield pts, outline, matrix, style
-        if tag in ("path", "line", "polyline", "polygon", "rect", "circle", "ellipse"):
-            yield from markers(outline, matrix, style, drawing)
+        seen = style["visibility"] not in ("hidden", "collapse")
+        inked = (tag in ("image", "foreignobject") or tag != "line" and not _clear(style["fill"], style["fill-opacity"])
+                 or not _clear(style["stroke"], style["stroke-opacity"]))
+        if tag == "text":  # its parts can have settings of their own
+            parts = [own(part) for part in elem.iter() if part is not elem]
+            seen = seen or any("visibility" in part for part in parts)
+            inked = inked or any("fill" in part or "stroke" in part for part in parts)
+        def paint():
+            if pts and (not hide or shown and seen and inked):
+                yield pts, outline, matrix, style, clip
+            if tag in _CROP_SHAPES and (not hide or shown and seen):
+                yield from markers(outline, matrix, style, drawing, clip)
 
-        for child in elem:
-            yield from walk(child, matrix, style, drawing, active)
-        if tag == "use":
-            link = (elem.get("href") or elem.get("{http://www.w3.org/1999/xlink}href") or "").strip()
-            target = ids.get(link[1:]) if link.startswith("#") else None
-            if target is not None and link not in drawing:
-                if next(uses) > _MAX_USES:  # <use> inside <use> can double at every level
-                    raise ValueError(f"this SVG repeats its artwork through <use> more than {_MAX_USES} times, too many to measure")
-                yield from walk(target, matrix, style, drawing, active, elem)
-        for flt, box in regions:
-            if box[0] <= box[2]:
-                yield _filter_region(flt, ids, box, canvas, fixed), "", matrix, style
+            for child in elem if tag != "foreignobject" else ():
+                yield from walk(child, matrix, style, drawing, active, view, clip, shown)
+            if tag == "use":
+                link = (elem.get("href") or elem.get("{http://www.w3.org/1999/xlink}href") or "").strip()
+                target = ids.get(link[1:]) if link.startswith("#") else None
+                if target is not None and link not in drawing:
+                    if next(uses) > _MAX_USES:  # <use> inside <use> can double at every level
+                        raise ValueError(f"this SVG repeats its artwork through <use> more than {_MAX_USES} times, too many to measure")
+                    yield from walk(target, matrix, style, drawing, active, view, clip, shown, elem)
+            for flt, box in regions:
+                if box[0] <= box[2] and (shown or not hide):
+                    yield _filter_region(flt, ids, box, *view), "", matrix, style, room
 
-    return walk(root, _IDENTITY, _STYLE, frozenset(), ())
+        shadows = _shadow_offsets(style["filter"], style["font-size"]) if shown or not hide else ()
+        if not shadows:
+            yield from paint()
+            if shadows is None:
+                x, y, w, h = _view_box(root) or (0, 0, *_canvas(root))
+                yield _box(x, y, x + w, y + h), "", _IDENTITY, _STYLE, None
+            return
+
+        bounds = _empty_box()
+        for marks, path, position, ink, clipped in paint():
+            yield marks, path, position, ink, clipped
+            # The filter can move a piece of paint back inside the output clip.
+            _cover(bounds, marks, position)
+            if path and not _clear(ink["stroke"], ink["stroke-opacity"]) and ink["stroke-width"]:
+                _cover(bounds, _stroke_points(_path_points(path)[1], position, ink, bounds), position)
+                if ink["vector-effect"] == "non-scaling-stroke":
+                    edge = ink["stroke-width"] * ink["stroke-miterlimit"] / 2
+                    x0, y0, x1, y1 = _region(marks, position)
+                    _cover(bounds, _box(x0 - edge, y0 - edge, x1 + edge, y1 + edge), _IDENTITY)
+        if bounds[0] <= bounds[2]:
+            a, b, c, d, _, _ = matrix
+            for dx, dy, blur in shadows:
+                x, y = a * dx + c * dy, b * dx + d * dy
+                bx, by = 4 * blur * math.hypot(a, c), 4 * blur * math.hypot(b, d)
+                x0, y0, x1, y1 = bounds
+                shadow = (x0 + x - bx, y0 + y - by, x1 + x + bx, y1 + y + by)
+                yield _box(*shadow), "", _IDENTITY, _STYLE, room
+                _cover(bounds, _box(*shadow), _IDENTITY)
+
+    em_of_root = _inherit(_STYLE, own(root))["font-size"]
+    return walk(root, _IDENTITY, _STYLE, frozenset(), (), (_canvas(root), fixed if _known_size(root) else {}))
 
 
 def _trace(points, sweep, axes):
@@ -756,35 +1187,36 @@ def _box(x0, y0, x1, y1):
     return [(x0, y0), (x1, y0), (x0, y1), (x1, y1)]
 
 
-def _shape_points(elem):
-    """Points around a shape, and its outline as path data if it can have a stroke."""
+def _shape_points(elem, get=None):
+    """Points around a shape, and its outline as path data if it can have a stroke. `get` reads its sizes."""
+    get = get or (lambda name, default=0.0: elem.get("d", "") if name == "d" else _length(elem.get(name) or "") or default)
     tag = elem.tag.split("}")[-1].lower()
-    if tag in ("rect", "image"):
-        x, y, w, h = (_f(elem.get(name)) for name in ("x", "y", "width", "height"))
+    if tag in ("rect", "image", "foreignobject"):
+        x, y, w, h = map(get, ("x", "y", "width", "height"))
         if w > 0 and h > 0:
-            # full=0: percentages and "auto" count as square corners, slightly outside round ones
-            rx, ry = (max(0.0, _length(elem.get(name) or elem.get(other) or "", full=0) or 0.0)
-                      for name, other in (("rx", "ry"), ("ry", "rx")))
+            rx, ry = get("rx", None), get("ry", None)
+            rx, ry = max(0.0, (ry if rx is None else rx) or 0.0), max(0.0, (rx if ry is None else ry) or 0.0)
             rx, ry = min(rx, w / 2), min(ry, h / 2)
             corner = f"A{rx} {ry} 0 0 1 "
-            return _box(x, y, x + w, y + h), "" if tag == "image" else (
+            return _box(x, y, x + w, y + h), "" if tag != "rect" else (
                 f"M{x + rx} {y}H{x + w - rx}{corner}{x + w} {y + ry}V{y + h - ry}{corner}{x + w - rx} {y + h}"
                 f"H{x + rx}{corner}{x} {y + h - ry}V{y + ry}{corner}{x + rx} {y}z")
     elif tag in ("circle", "ellipse"):
-        cx, cy = _f(elem.get("cx")), _f(elem.get("cy"))
-        rx, ry = (_f(elem.get(name)) for name in (("r", "r") if tag == "circle" else ("rx", "ry")))
+        cx, cy = get("cx"), get("cy")
+        rx, ry = (get(name, None) for name in (("r", "r") if tag == "circle" else ("rx", "ry")))
+        rx, ry = (ry if rx is None else rx) or 0.0, (rx if ry is None else ry) or 0.0
         if rx > 0 and ry > 0:
             return (_box(cx - rx, cy - ry, cx + rx, cy + ry),
                     f"M{cx - rx} {cy}A{rx} {ry} 0 0 1 {cx + rx} {cy}A{rx} {ry} 0 0 1 {cx - rx} {cy}z")
     elif tag == "line":
-        x1, y1, x2, y2 = (_f(elem.get(name)) for name in ("x1", "y1", "x2", "y2"))
+        x1, y1, x2, y2 = map(get, ("x1", "y1", "x2", "y2"))
         return [(x1, y1), (x2, y2)], f"M{x1} {y1}L{x2} {y2}"
     elif tag in ("polygon", "polyline"):
         nums = [float(n) for n in _NUM_RE.findall(elem.get("points", ""))]
         pts = list(zip(nums[0::2], nums[1::2]))
         return pts, "M" + " ".join(f"{x} {y}" for x, y in pts) + ("z" if tag == "polygon" else "")
     elif tag == "path":
-        return _path_points(elem.get("d", ""))[0], elem.get("d", "")
+        return _path_points(get("d"))[0], get("d")
     return [], ""
 
 
@@ -994,35 +1426,67 @@ def _cover(bounds, pts, matrix):
     bounds[:] = x0, y0, x1, y1
 
 
-def _crop_svg(svg_text, padding):
-    root = ET.fromstring(svg_text)
-    bounds, strokes, fixed = _empty_box(), [], {}
-    for media in {False, "@media" in svg_text}:  # such rules depend on the viewer, so fit the artwork with and without them
-        for pts, outline, matrix, style in _walk(root, media, fixed):
-            if not outline or style["stroke"] in ("none", "transparent") or not style["stroke-width"]:
-                _cover(bounds, pts, matrix)
+def _merge(bounds, pts, matrix, clip):
+    if clip is not None:
+        x0, y0, x1, y1 = _clip(clip, _region(pts, matrix))
+        pts, matrix = [(x0, y0), (x1, y1)] if x0 <= x1 and y0 <= y1 else [], _IDENTITY
+    _cover(bounds, pts, matrix)
+
+
+def _measure(root, media, hide, freeze):
+    """The box around the artwork, and the percentages to write down because they would follow the cropped canvas."""
+    bounds, strokes, found = _empty_box(), [], [{} for _ in media]
+    for rules, fixed in zip(media, found):
+        for pts, outline, matrix, style, clip in _walk(root, rules, fixed, hide, freeze):
+            if not outline or _clear(style["stroke"], style["stroke-opacity"]) or not style["stroke-width"]:
+                _merge(bounds, pts, matrix, clip)
                 continue
             outline = _path_points(outline)[1]
-            strokes.append((outline, matrix, style))
+            strokes.append((outline, matrix, style, clip))
             if style["vector-effect"] == "non-scaling-stroke":
                 # Drawn at full width after the matrix, but some renderers scale it like any other: fit both
                 a, b, c, d, e, f = matrix
                 outline = [([([(a * x + c * y, b * x + d * y) for x, y in points], sweep) for points, sweep in pieces], closed)
                            for pieces, closed in outline]
-                strokes.append((outline, (1.0, 0.0, 0.0, 1.0, e, f), style))
-    for outline, matrix, style in strokes:  # first where each line starts, which leaves most of a large drawing well inside
-        _cover(bounds, [points[0] for pieces, _ in outline for points, sweep in pieces if not sweep], matrix)
-    for outline, matrix, style in strokes:
-        _cover(bounds, _stroke_points(outline, matrix, style, bounds), matrix)
-    for flt, lengths in fixed.items():
-        flt.attrib.update(lengths)
+                strokes.append((outline, (1.0, 0.0, 0.0, 1.0, e, f), style, clip))
+    for outline, matrix, style, clip in strokes:  # first where each line starts, which leaves most of a large drawing well inside
+        starts = [points[0] for pieces, _ in outline for points, sweep in pieces if not sweep]
+        for start in [starts] if clip is None else ([point] for point in starts):
+            _merge(bounds, start, matrix, clip)
+    for outline, matrix, style, clip in strokes:
+        if clip is None or clip[0] < bounds[0] or clip[1] < bounds[1] or clip[2] > bounds[2] or clip[3] > bounds[3]:
+            _merge(bounds, _stroke_points(outline, matrix, style, bounds), matrix, clip)
+    # Only what holds with and without the @media rules can be written down for good.
+    first, *others = found
+    fixed = {elem: {name: value for name, value in settings.items() if all(other.get(elem, {}).get(name) == value for other in others)}
+             for elem, settings in first.items()}
+    return bounds, fixed
+
+
+def _crop_svg(svg_text, padding):
+    root = ET.fromstring(svg_text)
+    if re.search(r"\bdrop-shadow\(", svg_text, re.I) and not _plain_css(root):
+        # A selector this cropper cannot follow may still paint a shadow.
+        return svg_text, root.get("viewBox", "")
+    media = {False, "@media" in svg_text}  # such rules depend on the viewer, so fit the artwork with and without them
+    freeze = not _LIVELY.search(svg_text) and not _REACTS.search(svg_text)
+    bounds, fixed = _measure(root, media, _still(root, svg_text), freeze)
+    if bounds[0] > bounds[2]:  # nothing to see, so go by what is there
+        bounds, fixed = _measure(root, media, False, freeze)
+    if _known_size(root):
+        _pin_shares(root, _ids(root), fixed)
+    for elem, settings in fixed.items():
+        elem.attrib.update({name: value for name, value in settings.items() if isinstance(name, str)})
+        css = ";".join(f"{name[1]}:{value}!important" for name, value in settings.items() if not isinstance(name, str))
+        if css:
+            elem.set("style", f"{elem.get('style') or ''};{css}".lstrip(";"))
     x0, y0, x1, y1 = bounds
     if x0 <= x1:
         min_x, max_x = x0 - padding, x1 + padding
         min_y, max_y = y0 - padding, y1 + padding
         w = max(1.0, max_x - min_x)
         h = max(1.0, max_y - min_y)
-        root.attrib["viewBox"] = f"{min_x:g} {min_y:g} {w:g} {h:g}"
+        root.attrib["viewBox"] = " ".join(f"{n:g}" if abs(float(f"{n:g}") - n) < 0.001 else f"{n:.12g}" for n in (min_x, min_y, w, h))
         root.attrib["width"] = f"{w:g}"
         root.attrib["height"] = f"{h:g}"
     return ET.tostring(root, encoding="unicode", xml_declaration=False), root.attrib.get("viewBox", "")

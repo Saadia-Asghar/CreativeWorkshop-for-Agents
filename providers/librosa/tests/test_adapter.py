@@ -95,5 +95,28 @@ class LibrosaTests(unittest.TestCase):
         self.assertAlmostEqual(report["frames"][-1]["time_sec"], 0.5, delta=0.02)
 
 
+    def test_formats_libsndfile_cannot_read(self):
+        import imageio_ffmpeg
+        for ext, codec in (("m4a", "aac"), ("aac", "aac"), ("wma", "wmav2")):
+            with self.subTest(ext=ext):
+                path = os.path.join(self.tmp, f"tone.{ext}")
+                subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-nostdin", "-y", "-i", WAV,
+                                "-c:a", codec, path], check=True)
+                tempo = self.invoke("audio.analyze.tempo@1", path=path)["result"]["outputs"]["tempo"]
+                self.assertIn("bpm", tempo["props"])
+                beats = self.invoke("audio.analyze.beats@1", path=path)["result"]["outputs"]["beats"]
+                self.assertIn("tempo_bpm", beats["props"])
+                pitch = self.invoke("audio.analyze.pitch@1", {"min_hz": 100, "max_hz": 1000},
+                                    path=path)["result"]["outputs"]["pitch"]
+                self.assertGreater(pitch["props"]["median_hz"], 400)
+
+    def test_says_when_a_file_has_no_sound(self):
+        path = os.path.join(self.tmp, "notes.m4a")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("not a recording")
+        reply = self.invoke("audio.analyze.tempo@1", path=path)
+        self.assertIn("no sound could be read", reply["error"]["message"])
+
+
 if __name__ == "__main__":
     unittest.main()

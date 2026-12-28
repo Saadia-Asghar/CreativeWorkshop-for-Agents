@@ -213,6 +213,32 @@ class ScikitImageTests(unittest.TestCase):
                 self.assertEqual(denoised.size, first.size)
                 self.assertLess(max(ImageStat.Stat(ImageChops.difference(denoised, first)).mean), 12)
 
+    def test_a_gif_with_one_picture_is_read_like_a_png(self):
+        image = Image.new("RGB", (64, 48), (250, 250, 250))
+        image.paste((220, 60, 40), (16, 12, 48, 36))
+        png, gif = (os.path.join(self.tmp, f"logo.{ext}") for ext in ("png", "gif"))
+        image.save(png)
+        image.save(gif)
+        want, got = (self.invoke("image.analyze.sharpness@1", {}, path)["result"]["outputs"]["report"]["props"]
+                     for path in (png, gif))
+        self.assertEqual(got, want)
+        self.assertTrue(self.invoke("image.analyze.compare@1", {"reference": gif}, png)
+                        ["result"]["outputs"]["report"]["props"]["identical"])
+        for cap, settings in (("image.filter.denoise@1", {"strength": 0.02}),
+                              ("image.filter.edge-detect@1", {"method": "sobel"}),
+                              ("image.geometry.perspective@1", {"corners": "", "width": 32, "height": 24})):
+            with self.subTest(cap=cap):
+                a, b = (self.invoke(cap, settings, path)["result"]["outputs"]["image"]["props"] for path in (png, gif))
+                self.assertEqual((b["width"], b["height"]), (a["width"], a["height"]))
+
+        clear = Image.new("RGBA", (64, 48), (0, 0, 0, 0))
+        clear.paste((220, 60, 40, 255), (16, 12, 48, 36))
+        clear_gif = os.path.join(self.tmp, "clear.gif")
+        clear.save(clear_gif)
+        denoised = self.pictures(("image.filter.denoise@1", {"strength": 0.02}, clear_gif))[0].convert("RGBA")
+        self.assertEqual(denoised.getpixel((0, 0))[3], 0)
+        self.assertEqual(denoised.getpixel((32, 24))[3], 255)
+
     def test_flat_image_reports_finite_blur_score(self):
         path = os.path.join(self.tmp, "flat.png")
         Image.new("RGB", (32, 32)).save(path)

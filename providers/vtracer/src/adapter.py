@@ -14,11 +14,18 @@ from PIL import ExifTags, Image, ImageOps
 CURVES = {"smooth": "spline", "polygon": "polygon", "pixel": "pixel"}
 
 
-def _upright(path, folder):
-    """vtracer ignores the EXIF orientation tag phones write, so hand it a turned copy of a tagged photo."""
+EXTENSIONS = {"PNG": (".png",), "JPEG": (".jpg", ".jpeg"), "WEBP": (".webp",), "BMP": (".bmp",), "GIF": (".gif",), "TIFF": (".tif", ".tiff")}
+
+
+def _readable(path, folder):
+    """The picture as vtracer can read it.
+
+    It ignores the EXIF orientation tag phones write, and goes by the extension, which is often wrong on pictures from the web.
+    """
     try:
         with Image.open(path) as im:
-            if im.getexif().get(ExifTags.Base.Orientation, 1) == 1:
+            named_right = path.lower().endswith(EXTENSIONS.get(im.format, ()))
+            if named_right and im.getexif().get(ExifTags.Base.Orientation, 1) == 1:
                 return path
             turned = ImageOps.exif_transpose(im)
     except (OSError, Image.DecompressionBombError):     # leave unreadable and huge files to vtracer
@@ -62,7 +69,7 @@ def _trace_black_and_white(source, target, config, folder):
 def trace(params):
     s = params.get("settings", {})
     folder = params["output_dir"]
-    source = _upright(params["inputs"]["image"]["path"], folder)
+    source = _readable(params["inputs"]["image"]["path"], folder)
     target = os.path.join(folder, "vector.svg")
     config = vtracer.Config(
         clustering="binary" if s["palette"] == "black-and-white" else "color-cluster",

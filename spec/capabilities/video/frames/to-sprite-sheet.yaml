@@ -1,0 +1,45 @@
+capability: video.frames.to-sprite-sheet
+version: 1.0.0
+summary: Sample frames across a video into sprite sheets, with a JSON atlas of each frame's position and timestamp, bundled in a ZIP archive.
+inputs:
+  video:
+    type: Video
+    primary: true
+    description: the video to sample
+outputs:
+  archive:
+    type: Archive
+    primary: true
+    description: "ZIP with sprite-001.png and further sheets, plus atlas.json"
+settings:
+  frames:
+    type: integer
+    minimum: 1
+    maximum: 120
+    default: 12
+    description: how many distinct decoded frames to sample across the picture timeline
+  columns:
+    type: integer
+    minimum: 0
+    maximum: 12
+    default: 0
+    description: tiles across each sheet; 0 picks a compact grid from the frame count
+  tile_width:
+    type: integer
+    minimum: 32
+    maximum: 480
+    default: 160
+    description: width of each tile in pixels; the height follows the picture shape
+  padding:
+    type: integer
+    minimum: 0
+    maximum: 16
+    default: 0
+    description: transparent gap in pixels between tiles and around the sheet
+  max_rows:
+    type: integer
+    minimum: 1
+    maximum: 12
+    default: 8
+    description: most rows on one sheet; extra frames continue on the next sheet
+deterministic: true

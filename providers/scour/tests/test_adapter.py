@@ -2,6 +2,7 @@ import math
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -337,7 +338,7 @@ class TestScourAdapter(unittest.TestCase):
 
     def test_crop_places_mid_markers_on_the_bisector(self):
         body = ('<defs><marker id="a" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto">'
-                '<rect width="10" height="10"/></marker></defs><path d="M20 50H60V80" fill="none" marker-mid="url(#a)"/>')
+                '<rect width="10" height="10"/></marker></defs><path d="M20 50H60V80" marker-mid="url(#a)"/>')
         self.assertCrops(body, "20 50 47.0711 30")
 
     def test_markers_look_past_repeated_points_for_the_nearest_directions(self):
@@ -349,13 +350,13 @@ class TestScourAdapter(unittest.TestCase):
 
     def test_crop_fits_either_angle_where_a_closed_path_joins(self):
         body = ('<defs><marker id="a" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="2" orient="auto">'
-                '<rect width="10" height="2"/></marker></defs><path d="M20 20H60V60Z" fill="none" marker-start="url(#a)"/>')
+                '<rect width="10" height="2"/></marker></defs><path d="M20 20H60V60Z" marker-start="url(#a)"/>')
         self.assertCrops(body, "20 10.7612 40 49.2388")
 
     def test_crop_keeps_marker_paint_outside_its_viewport(self):
         body = ('<defs><marker id="a" markerUnits="userSpaceOnUse" markerWidth="2" markerHeight="2" {}>'
                 '<rect x="-5" y="-5" width="10" height="10"/></marker></defs>'
-                '<line x1="20" y1="50" x2="60" y2="50" marker-end="url(#a)"/>')
+                '<path d="M20 50H60" marker-end="url(#a)"/>')
         self.assertCrops(body.format(""), "20 50 42 2")
         self.assertCrops(body.format('overflow="visible"'), "20 45 45 10")
         self.assertCrops(body.format('style="overflow:visible"'), "20 45 45 10")
@@ -364,7 +365,7 @@ class TestScourAdapter(unittest.TestCase):
     def test_marker_overflow_does_not_inherit_from_ancestor(self):
         body = ('<defs><marker id="a" markerUnits="userSpaceOnUse" markerWidth="2" markerHeight="2">'
                 '<rect x="-5" y="-5" width="10" height="10"/></marker></defs>'
-                '<line x1="20" y1="50" x2="60" y2="50" marker-end="url(#a)"/>')
+                '<path d="M20 50H60" marker-end="url(#a)"/>')
         for root in ('viewBox="0 0 100 100" overflow="visible"',
                      'viewBox="0 0 100 100" style="overflow:visible"'):
             self.assertCrops(body, "20 50 42 2", root=root)
@@ -382,6 +383,245 @@ class TestScourAdapter(unittest.TestCase):
                 ('<circle cx="30" cy="30" r="5" marker-start="url(#a)"/>', "23 25 12 10"),
                 ('<ellipse cx="30" cy="30" rx="5" ry="3" marker-start="url(#a)"/>', "23 27 12 6")):
             self.assertCrops(marker + shape, expected)
+
+    CLIP = '<clipPath id="c"><rect x="20" y="20" width="50" height="50"/></clipPath>'
+    DOT = '<rect x="50" y="50" width="10" height="10"/>'
+
+    def test_crop_stops_at_a_clip_path_or_mask(self):
+        # Every box here and below is where Chrome paints.
+        big, clip = '<rect x="-500" y="-500" width="2000" height="2000"/>', self.CLIP
+        for body, expected in (
+                (f'{clip}<g clip-path="url(#c)">{big}</g>', "20 20 50 50"),
+                (f"{clip}<g style=\"clip-path: url('#c')\">{big}</g>", "20 20 50 50"),
+                (f'{clip}<style>.k{{clip-path:url(#c)}}</style><g class="k">{big}</g>', "20 20 50 50"),
+                (f'{clip}<g transform="translate(5 5) scale(2)" clip-path="url(#c)">{big}</g>', "45 45 100 100"),
+                (f'{clip}<g clip-path="url(#c)"><path d="M0 0L200 200" stroke="red" stroke-width="30"/></g>', "20 20 50 50"),
+                (f'{clip}<g clip-path="url(#c)">{self.DOT}</g>', "50 50 10 10"),
+                (f'{clip}<clipPath id="d"><rect x="40" y="40" width="50" height="50"/></clipPath><g clip-path="url(#c)"><g clip-path="url(#d)">{big}</g></g>', "40 40 30 30"),
+                (f'{clip}<clipPath id="d" clip-path="url(#c)"><circle cx="70" cy="70" r="30"/></clipPath><g clip-path="url(#d)">{big}</g>', "40 40 30 30"),
+                (f'<defs><rect id="r" width="20" height="20"/></defs><clipPath id="c" transform="translate(5 0)"><use href="#r" x="40" y="40"/></clipPath><g clip-path="url(#c)">{big}</g>', "45 40 20 20"),
+                (f'<clipPath id="c"><rect width="9" height="9"/><rect width="90" height="90" display="none"/></clipPath><g clip-path="url(#c)">{big}</g>', "0 0 9 9"),
+                (f'{self.DOT}<clipPath id="c"/><g clip-path="url(#c)">{big}</g>', "50 50 10 10"),
+                (f'<mask id="m" maskUnits="userSpaceOnUse" x="20" y="20" width="50" height="50">{big}</mask><g mask="url(#m)">{big}</g>', "20 20 50 50"),
+                ('<clipPath id="c"><rect width="20" height="20"/></clipPath><defs><rect id="r" width="90" height="90"/></defs><use href="#r" x="50" y="50" clip-path="url(#c)"/>', "50 50 20 20"),
+                # not measured, so the whole shape stays
+                (f'<clipPath id="c" clipPathUnits="objectBoundingBox"><rect width=".5" height=".5"/></clipPath><g clip-path="url(#c)">{self.DOT}</g>', "50 50 10 10"),
+                (f'<clipPath id="c"><text>Hi</text></clipPath><g clip-path="url(#c)">{self.DOT}</g>', "50 50 10 10"),
+                (f'<g clip-path="url(#gone)">{self.DOT}</g>', "50 50 10 10"),
+                ('<clipPath id="c" clip-path="url(#c)"><rect width="20" height="20"/></clipPath><rect clip-path="url(#c)" width="90" height="90"/>', "0 0 20 20")):
+            self.assertCrops(body, expected)
+
+    def test_crop_leaves_out_what_cannot_be_seen(self):
+        for hidden in ('<path d="M0 0h90v90H0z" fill="none"/>', '<g fill="none"><path d="M0 0h90v90H0z"/></g>', '<style>.n{fill:none}</style><path class="n" d="M0 0h90v90H0z"/>',
+                       '<rect width="90" height="90" fill-opacity="0"/>', '<rect width="90" height="90" fill="transparent"/>', '<rect width="90" height="90" fill="rgba(1, 2, 3, 0)"/>',
+                       '<rect width="90" height="90" fill="rgb(1 2 3 / 0%)"/>', '<rect width="90" height="90" fill="#1230"/>', '<rect width="90" height="90" display="none"/>',
+                       '<g style="display:none"><rect width="90" height="90" display="inline"/></g>', '<rect width="90" height="90" visibility="hidden"/>',
+                       '<g opacity="0"><rect width="90" height="90" opacity="1"/></g>', '<line x2="90" y2="90"/>', '<text y="20" fill="none">Hi</text>',
+                       '<path d="M0 0h90" fill="none" stroke="red" stroke-opacity="0"/>', '<defs><path id="p" d="M0 0h90v9" display="none"/></defs><use href="#p"/>'):
+            self.assertCrops(self.DOT + hidden, "50 50 10 10")
+        for seen in ('<rect width="90" height="90" fill="rgba(1, 2, 3, 0.1)"/>', '<rect width="90" height="90" fill="rgb(1,2,0)"/>', '<rect width="90" height="90" fill="#112200"/>',
+                     '<g visibility="hidden"><rect width="90" height="90" visibility="visible"/></g>', '<foreignObject width="90" height="90"/>',
+                     '<style>@media print{.a{display:none}}</style><rect class="a" width="90" height="90"/>'):
+            self.assertCrops(self.DOT + seen, "0 0 90 90")
+        self.assertCrops('<path d="M20 20h50v50H20z" fill="none"/>', "20 20 50 50")  # nothing to see at all, so go by what is there
+
+    def test_crop_retains_css_drop_shadows_without_the_invisible_guide(self):
+        guide = '<path d="M0 0h100v100H0z" fill="none"/>'
+        shape = '<rect x="20" y="20" width="15" height="10"/>'
+        self.assertCrops(guide + '<g style="filter:drop-shadow(20px 10px 0 red)">' + shape + '</g>', '20 20 35 20')
+        self.assertCrops(guide + '<style>.s{filter:drop-shadow(20px 10px rgb(255,0,0))}</style>'
+                         '<g class="s" transform="scale(2)">' + shape + '</g>', '40 40 70 40')
+        stroke = '<rect x="20" y="20" width="15" height="10" fill="none" stroke="red" stroke-width="4" '
+        self.assertCrops(guide + stroke + 'style="filter:drop-shadow(-10px -5px blue)"/>', '8 13 29 19')
+
+    def test_crop_keeps_what_may_show_up_later(self):
+        for lively in ('<rect width="90" height="90" opacity="0"><animate attributeName="opacity" to="1" dur="1s"/></rect>',
+                       '<style>.a{opacity:0} .a:hover{opacity:1}</style><rect class="a" width="90" height="90"/>',
+                       '<style>@keyframes x{to{opacity:1}}</style><rect opacity="0" width="90" height="90"/>', '<script/><rect display="none" width="90" height="90"/>'):
+            self.assertCrops(self.DOT + lively, "0 0 90 90")
+
+    def test_crop_follows_css_transforms(self):
+        box, bar = '<rect width="10" height="10" {}/>', '<rect x="50" y="50" width="40" height="10" {}/>'
+        for shape, css, expected in (
+                (box, "transform:translate(50px,50px)", "50 50 10 10"), (box, "transform:translateX(1in) scale(200%, 1)", "96 0 20 10"),
+                (box, "transform:translate3d(50px,40px,0) scaleX(2)", "50 40 20 10"), (box, "transform:matrix(2,0,0,2,50,40)", "50 40 20 20"),
+                (bar, "transform:rotate(.25turn);transform-origin:50px 50px", "40 50 10 40"), (bar, "transform:rotate(90deg);transform-box:fill-box;transform-origin:center", "65 35 10 40"),
+                (bar, "transform:translate(100%,200%);transform-box:fill-box", "90 70 40 10"), (box, "translate:50px 60px;rotate:90deg;scale:2", "30 60 20 20"),
+                # browsers skip these two, so the attribute counts
+                (box.replace("/>", ' transform="translate(5 5)"/>'), "transform:translate(50 50)", "5 5 10 10"), (box.replace("/>", ' transform="translate(5 5)"/>'), "transform:wobble(1px)", "5 5 10 10"),
+                (box.replace("/>", ' transform="translate(5 5)"/>'), "transform:none", "0 0 10 10")):
+            self.assertCrops(shape.format(f'style="{css}"'), expected)
+        self.assertCrops("<style>.a{transform:translate(50px,50px)}</style>" + box.format('class="a"'), "50 50 10 10")
+        self.assertCrops(bar.format('transform="rotate(90)" transform-origin="50 50"'), "40 50 10 40")
+        self.assertCrops(box.format('style="transform:none"').replace("<rect", '<clipPath id="c"><rect style="transform:translate(5px,5px)" width="9" height="9"/></clipPath><rect clip-path="url(#c)"'), "5 5 5 5")
+        # shares of the canvas are written down, because the crop changes the canvas
+        for css, expected, matrix in (("transform:translate(50%,25%)", "50 25 10 10", "1,0,0,1,50,25"), ("transform:scale(2);transform-origin:right", "-100 -50 20 20", "2,0,0,2,-100,-50")):
+            out = self.assertCrops(box.format(f'style="{css}"'), expected)
+            self.assertIn(f"transform:matrix({matrix})!important;transform-origin:0 0!important", out)
+        for css, reason in (("transform:rotateX(9deg)", "cannot be measured"), ("transform:translate(var(--x),0)", "cannot be measured"), ("transform:scale(2);transform-origin:calc(1px + 1%)", "transform-origin"),
+                            ("transform:scale(2);transform-box:stroke-box", "transform-box")):
+            body = box.format(f'style="{css}"')
+            with self.subTest(css=css), self.assertRaisesRegex(ValueError, reason):
+                adapter._crop_svg(f'<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>', 0)
+
+    def test_crop_places_nested_drawings(self):
+        big = '<rect width="500" height="500"/>'
+        for body, expected in (
+                (f'<svg x="70" y="10" width="20" height="20">{big}</svg>', "70 10 20 20"),
+                ('<svg x="50" y="10" width="40" height="20" viewBox="0 0 10 10"><circle cx="5" cy="5" r="5"/></svg>', "60 10 20 20"),
+                ('<svg x="50" y="10" width="20" height="20" overflow="visible"><rect width="40" height="30"/></svg>', "50 10 40 30"),
+                ('<svg x="50%" width="25%" height="25%"><rect width="100%" height="100%"/></svg>', "50 0 25 25"),
+                (f'<symbol id="s" viewBox="0 0 10 10">{big}</symbol><use href="#s" x="50" y="50" width="20" height="20"/>', "50 50 20 20"),
+                ('<defs><svg id="s" width="10" height="10" viewBox="0 0 1 1"><rect width="1" height="1"/></svg></defs><use href="#s" x="50" y="50"/>', "50 50 10 10")):
+            self.assertCrops(body, expected)
+        # without a size it fills the canvas, which the crop changes
+        out = self.assertCrops('<symbol id="s" viewBox="0 0 10 10"><rect x="5" y="5" width="2" height="2"/></symbol><use href="#s"/>', "50 50 20 20")
+        self.assertIn('<use href="#s" width="100" height="100" />', out)
+
+    def test_crop_reads_units_percentages_and_css_sizes(self):
+        for body, expected, kept in (
+                ('<rect x="1in" y="1pc" width="2em" height="10"/>', "96 16 32 10", 'x="1in"'), ('<rect width="100%" height="100%"/>', "0 0 100 50", 'width="100" height="50"'),
+                ('<circle cx="50%" cy="50%" r="10%"/>', "42.0943 17.0943 15.8114 15.8114", 'cx="50" cy="25" r="7.90569415042"'),
+                ('<line x1="10%" y1="10%" x2="50%" y2="50%" stroke="red" stroke-linecap="round"/>', "9.5 4.5 41 21", 'x1="10" y1="5" x2="50" y2="25"'),
+                ('<rect style="x:50px;y:20px;width:20px;height:20px"/>', "50 20 20 20", "x:50px"), ('<rect style="width:50%;height:50%"/>', "0 0 50 25", "width:50px!important;height:25px!important"),
+                ("<path style=\"d:path('M50 20H70V30')\"/>", "50 20 20 10", "M50"), ('<ellipse cx="50" cy="20" rx="5"/>', "45 15 10 10", 'rx="5"'),
+                ('<linearGradient id="g" gradientUnits="userSpaceOnUse"/><rect x="50" width="9" height="9" fill="url(#g)"/>', "50 0 9 9", 'x1="0" y1="0" x2="100" y2="0"')):
+            self.assertIn(kept, self.assertCrops(body, expected, root='viewBox="0 0 100 50"'))
+
+    def test_crop_never_cuts_what_chrome_paints(self):
+        """Every one of these came out too small, too large or changed at some point. Chrome paints inside each box."""
+        for body, expected in (
+                ('<rect x="50" y="50" width="10" height="10"/><style>.a{fill:none}.a[data-on]{fill:red}</style><rect class="a" data-on="1" width="90" height="90"/>', "0 0 90 90"),
+                ('<rect x="50" y="50" width="10" height="10"/><style>.a{opacity:0}.a:not(.off){opacity:1}</style><rect class="a" data-on="1" width="90" height="90"/>', "0 0 90 90"),
+                ('<rect x="50" y="50" width="10" height="10"/><style>.b rect{display:none}.b rect:first-child{display:block}</style><g class="b"><rect class="a" data-on="1" width="90" height="90"/></g>', "0 0 90 90"),
+                ('<rect x="50" y="50" width="10" height="10"/><style>.a{fill:none}rect+.a{fill:red}</style><rect x="50" y="50" width="10" height="10"/><rect class="a" data-on="1" width="90" height="90"/>', "0 0 90 90"),
+                ('<rect x="50" y="50" width="10" height="10"/><style>.a{fill:none}:root .a{fill:red}</style><rect class="a" data-on="1" width="90" height="90"/>', "0 0 90 90"),
+                ('<rect x="50" y="50" width="10" height="10"/><style>.h{display:none}.md\\:b{display:inline}</style><rect class="h md:b" width="90" height="90"/>', "0 0 90 90"),
+                ('<rect x="50" y="50" width="10" height="10"/><style>@layer b,a;@layer a{.a{fill:red}}@layer b{.a{fill:none}}</style><rect class="a" data-on="1" width="90" height="90"/>', "0 0 90 90"),
+                ('<rect x="50" y="50" width="10" height="10"/><style>@supports not (display:grid){.a{display:none}}</style><rect class="a" data-on="1" width="90" height="90"/>', "0 0 90 90"),
+                ('<rect x="50" y="50" width="10" height="10"/><style media="print">.a{display:none}</style><rect class="a" data-on="1" width="90" height="90"/>', "0 0 90 90"),
+                ('<style>.a,.b{display:none}@media(min-width:1px){.a{display:inline}}@media(min-width:5000px){.a{display:none}.b{display:inline}}</style><rect class="a" width="90" height="90"/><rect class="b" width="20" height="20"/>', "0 0 90 90"),
+                ('<rect x="50" y="50" width="10" height="10"/><style>.a{display:none}@media screen{.a{display:inline}}@media print{.a{display:none}}</style><rect class="a" data-on="1" width="90" height="90"/>', "0 0 90 90"),
+                ('<style>@media print{.a{width:50%}}</style><rect class="a" x="50" y="50" width="20" height="20"/>', "50 50 100 20"),
+                ('<style>@media print{.a{transform:translate(25%,0)}}</style><rect class="a" x="50" y="50" width="20" height="20"/>', "50 50 70 20"),
+                ('<clipPath id="a"><rect width="80" height="80"/></clipPath><rect width="60" height="60" clip-path="url(#a)"/><clipPath id="a"><rect width="20" height="20"/></clipPath>', "0 0 60 60"),
+                ('<style>.w rect{display:none}</style><defs><g class="w"><rect id="r" width="90" height="90"/></g></defs><rect x="50" y="50" width="10" height="10"/><use href="#r"/>', "0 0 90 90"),
+                ('<clipPath id="c"><rect width="5" height="5"/></clipPath><symbol id="s" clip-path="url(#c)" viewBox="0 0 10 10"><rect width="10" height="10"/></symbol><use href="#s" x="50" y="50" width="100" height="100"/>', "50 50 100 100"),
+                ('<rect width="9" height="9" style="transform:none;transform-origin:var(--x)"/>', "0 0 9 9"),
+                ('<rect x="5" y="5" width="9" height="9" transform="scale(2)" transform-origin="5,5"/>', "10 10 18 18"),
+                ('<rect x="5" y="5" width="9" height="9" style="transform:scale(2);transform-origin:foo"/>', "10 10 18 18"),
+                ('<rect x="5" y="5" width="9" height="9" style="transform:scale(2);transform-origin:initial"/>', "-90 -90 18 18"),
+                ('<g style="transform-box:fill-box;transform-origin:center;transform:rotate(90deg)"><rect x="50" y="50" width="40" height="10"/><text/></g>', "65 35 10 40"),
+                ('<clipPath id="c" display="none"><rect width="9" height="9"/></clipPath><rect clip-path="url(#c)" width="90" height="90"/>', "0 0 90 90"),
+                ('<mask id="m" maskUnits="userSpaceOnUse" x="0" y="0" width="100" height="100" style="x:0;width:20px"><rect width="100" height="100" fill="#fff"/></mask><rect mask="url(#m)" width="90" height="90"/>', "0 0 90 90"),
+                ('<mask id="m"><rect width="100%" height="100%" fill="#fff"/><circle cx="150" cy="150" r="10" fill="#000"/></mask><circle cx="150" cy="150" r="30" mask="url(#m)" fill="red"/>', "120 120 60 60"),
+                ('<pattern id="p" patternUnits="userSpaceOnUse" width="40" height="40"><rect width="10%" height="10%" fill="red"/></pattern><rect x="100" y="100" width="80" height="80" fill="url(#p)"/>', "100 100 80 80"),
+                ('<filter id="f" x="0" y="0" width="1" height="1"><feFlood x="55%" y="55%" width="10%" height="10%" flood-color="red"/></filter><rect filter="url(#f)" x="100" y="100" width="80" height="80"/>', "100 100 80 80"),
+                ('<style>@keyframes z{to{fill:red}}</style><rect style="transform-origin:center;transform:rotate(90deg)" x="110" y="110" width="40" height="20"/>', "70 110 20 40"),
+                ('<style>@keyframes z{to{fill:red}}.s{transform-origin:50% 50%;transform:rotate(90deg);animation:z 1s infinite paused}</style><rect class="s" x="110" y="110" width="40" height="20"/>', "70 110 20 40"),
+                ('<path d="M50 100C50 0 150 0 150 100" style="transform-box:fill-box;transform-origin:center;transform:rotate(90deg)"/>', "62.5 12.5 100 100"),
+                ('<g style="transform-box:fill-box;transform-origin:center;transform:rotate(90deg)"><path d="M50 50h80v80H50z" fill="none"/><path d="M50 50h20v10H50z"/></g>', "120 50 10 20"),
+                ('<g style="transform-box:fill-box;transform-origin:center;transform:rotate(90deg)"><path d="M50 50h80v80H50z" opacity="0"/><path d="M50 50h20v10H50z"/></g>', "120 50 10 20"),
+                ('<g style="transform-box:fill-box;transform-origin:center;transform:rotate(90deg)"><path d="M50 50h80v80H50z" visibility="hidden"/><path d="M50 50h20v10H50z"/></g>', "120 50 10 20"),
+                ('<g style="transform-box:fill-box;transform-origin:center;transform:rotate(90deg)"><path d="M50 50h80v80H50z" display="none"/><path d="M50 50h20v10H50z"/></g>', "55 45 10 20"),
+                ('<defs><rect id="r" width="40" height="10"/></defs><use href="#r" x="50" y="50" style="transform-box:fill-box;transform-origin:center;transform:rotate(90deg)"/>', "-35 35 10 40"),
+                ('<defs><rect id="r" width="40" height="10"/></defs><g style="transform-box:fill-box;transform-origin:center;transform:rotate(90deg)"><use href="#r" x="50" y="50"/></g>', "65 35 10 40"),
+                ('<g style="transform-box:fill-box;transform-origin:center;transform:rotate(90deg)"><rect x="50" y="50" width="40" height="10" transform="rotate(30)"/><path d="M50 100C50 0 150 0 150 100" transform="scale(.5)"/></g>', "1.91987 23.8814 96.9615 61.6987"),
+                ('<path d="M50 80A30 10 45 0 1 100 90z" style="transform-box:fill-box;transform-origin:center;transform:rotate(90deg)"/>', "49.6447 39.6447 40.3553 60.3553"),
+                ('<clipPath id="c"><rect width="100%" height="100%"/></clipPath><svg x="20" y="20" width="100" height="100" viewBox="0 0 20 20" overflow="visible"><rect width="30" height="30" clip-path="url(#c)"/></svg>', "20 20 150 150"),
+                ('<g font-size="40"><rect x="2rem" y="2rem" width="9" height="9"/></g>', "32 32 9 9"),
+                ("<linearGradient id='a' gradientUnits='userSpaceOnUse'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient><linearGradient id='b' href='#a' x1='40%' x2='60%'/><rect x='50' y='50' width='100' height='20' fill='url(#b)'/>", "50 50 100 20"),
+                ("<linearGradient id='a' gradientUnits='userSpaceOnUse'><stop stop-color='red'/><stop offset='1' stop-color='blue'/></linearGradient><linearGradient id='b' href='#a'/><rect x='50' y='50' width='100' height='20' fill='url(#b)'/>", "50 50 100 20"),
+                ('<defs><rect id="r" width="10" height="10"/></defs><use href="#r" style="x:50px;y:50px"/>', "50 50 10 10"),
+                ('<rect width="9" height="9" style="translate:50px 50px 0px"/>', "50 50 9 9"),
+                ('<rect x="50" width="9" height="20" style="rotate:z 90deg"/>', "-20 50 20 9"),
+                ('<rect x="5" y="5" width="9" height="9" style="scale:2 2 1"/>', "10 10 18 18"),
+                ('<rect x="50" y="50" width="9" height="9" style="transform:scale(2);transform-origin:50 50"/>', "100 100 18 18"),
+                ('<rect width="9" height="9" transform="translate(50 50)" style="transform:initial"/>', "0 0 9 9"),
+                ('<symbol id="s" width="20" height="20"><circle cx="10" cy="10" r="20"/></symbol><use href="#s" x="10" y="50"/>', "10 50 20 20"),
+                ('<symbol id="s" viewBox="0 0 10 10" overflow="visible"><circle cx="10" cy="10" r="5"/></symbol><use href="#s" x="50" y="50" width="20" height="20"/>', "60 60 20 20"),
+                ('<symbol id="s"><circle cx="70" cy="70" r="20"/></symbol><use href="#s" x="10"/>', "60 50 40 40"),
+                ('<svg x="20" y="20" width="100" height="100" viewBox="0 0 50 50"><svg x="10" y="10" width="50%" height="50%" viewBox="0 0 1 1"><rect width="100%" height="100%"/></svg></svg>', "40 40 50 50"),
+                ('<svg x="20" y="20" width="100" height="50" viewBox="0 0 10 10" preserveAspectRatio="xMidYMid slice"><rect width="10" height="10"/></svg>', "20 20 100 50"),
+                ('<clipPath id="c"><rect x="50" y="50" width="10" height="10"/></clipPath><svg x="50" y="50" width="30" height="30" clip-path="url(#c)"><rect width="100" height="100"/></svg>', "50 50 100 100"),
+                ('<rect width="5" height="5" x="9" y="9"/><svg opacity="0"><rect width="100" height="100"/></svg>', "9 9 5 5"),
+                ('<clipPath id="c"><rect width="20" height="20"/></clipPath><defs><g id="r"><rect clip-path="url(#c)" width="100" height="100"/></g></defs><use href="#r" x="50" y="50"/><use href="#r" x="150" y="50" transform="scale(.5)"/>', "50 25 35 45"),
+                ('<clipPath id="c"><rect x="20" y="20" width="10" height="10"/><rect x="90" y="90" width="10" height="10"/></clipPath><rect clip-path="url(#c)" width="200" height="200"/>', "20 20 80 80"),
+                ('<clipPath id="c"><rect width="60" height="60"/></clipPath><marker id="a" markerWidth="10" markerHeight="10"><rect width="10" height="10" fill="red"/></marker><path clip-path="url(#c)" d="M20 20L100 100" stroke="#000" marker-end="url(#a)"/>', "19.6464 19.6464 40.3536 40.3536"),
+                ('<filter id="f" x="0" y="0" width="1" height="1"><feFlood flood-color="red"/></filter><g filter="url(#f)"><rect x="50" y="50" width="40" height="40" fill="none"/></g>', "50 50 40 40"),
+                ('<filter id="f" x="0" y="0" width="1" height="1"><feFlood flood-color="red"/></filter><g filter="url(#f)"><rect x="50" y="50" width="10" height="10"/><rect x="50" y="50" width="40" height="40" opacity="0"/></g>', "50 50 40 40"),
+                ('<text x="50" y="50" fill="none">aa<tspan fill="red">Hello</tspan></text>', "46.8 32.4 84 23.2"),
+                ('<text x="50" y="50" visibility="hidden">aa<tspan visibility="visible">Hello</tspan></text>', "46.8 32.4 84 23.2"),
+                ('<rect x="50" y="50" width="40" height="10" style="transform:scale(2);transform-origin:left"/>', "100 0 80 20"),
+                ('<rect x="50" y="50" width="40" height="10" style="transform:scale(2);transform-origin:bottom right"/>', "-100 -100 80 20"),
+                ('<rect x="50" y="50" width="40" height="10" style="transform:scale(.5);transform-origin:100% 25%"/>', "125 50 20 5"),
+                ('<g style="transform:rotate(90deg);transform-box:fill-box;transform-origin:50% 50%"><rect x="50" y="50" width="40" height="10"/><circle cx="100" cy="60" r="10"/></g>', "70 30 20 60"),
+                ('<path d="M0 0h20" stroke="red" stroke-width="10" style="transform:translate(50px,50px) scale(2,1)"/>', "50 45 40 10"),
+                ('<circle cx="100" cy="100" r="25%"/><rect x="10" y="10" width="50" height="50" rx="50%"/>', "10 10 140 140"),
+                ('<g font-size="20"><rect x="2em" y="2em" width="1em" height="1em"/></g>', "40 40 20 20"),
+                ('<circle cx="36pt" cy="36pt" r="10pt"/><line x1="1cm" y1="1cm" x2="2cm" y2="1cm" stroke="red"/>', "34.6667 34.6667 40.9239 26.6667"),
+                ('<style>a:hover{fill:red}.b{width:25%}</style><rect class="b" x="50" y="50" height="20"/>', "50 50 50 20"),
+                ('<style>a:hover{fill:red}</style><rect x="110" y="110" width="40" height="20" style="transform-origin:center;transform:rotate(90deg)"/>', "70 110 20 40"),
+                ('<style>@media (prefers-color-scheme:dark){.q{fill:#fff}}</style><rect x="110" y="110" width="40" height="20" style="transform-origin:center;transform:rotate(90deg)"/>', "70 110 20 40"),
+                ('<g id="a"/><g id="a"/><rect x="50" y="50" width="20" height="20" style="transform:translate(25%,25%)"/>', "100 100 20 20"),
+                ('<style>a:hover{fill:red}</style><rect x="50%" y="50%" width="10%" height="10%"/>', "100 100 20 20"),
+                ('<symbol id="s" viewBox="0 0 24 24"><rect width="24" height="24"/></symbol><g style="transform-box:fill-box;transform-origin:center;transform:rotate(90deg)"><use href="#s" x="40" y="40" width="24" height="24"/><rect x="40" y="40" width="60" height="4"/></g>', "58 22 24 60"),
+                ('<symbol id="s" viewBox="0 0 24 24"><rect width="24" height="24"/></symbol><use style="transform-box:fill-box;transform-origin:center;transform:rotate(90deg)" href="#s" x="40" y="40" width="24" height="30"/>', "-40 43 24 24"),
+                ('<defs><rect id="r" width="50%" height="50%"/></defs><svg x="50" y="50" width="100" height="100"><use href="#r"/></svg>', "50 50 50 50"),
+                ('<symbol id="s" viewBox="0 0 10 10"><rect width="50%" height="50%"/></symbol><use href="#s" x="50" y="50" width="100" height="100"/>', "50 50 50 50"),
+                ('<rect x="50" y="50" width="10" height="10"/><rect width="90" height="90" style="opacity:1;opacity:0px"/>', "0 0 90 90"),
+                ('<rect x="50" y="50" width="10" height="10"/><rect width="90" height="90" opacity="0em"/>', "0 0 90 90"),
+                ('<rect x="50" y="50" width="10" height="10"/><rect width="90" height="90" fill-opacity="0px"/>', "0 0 90 90"),
+                ('<rect x="50" y="50" width="10" height="10"/><rect width="90" height="90" style="visibility:visible;visibility:hide"/>', "0 0 90 90"),
+                ('<rect x="50" y="50" width="10" height="10"/><style type="text/x">.b{fill:none}</style><rect width="90" height="90" class="b"/>', "0 0 90 90"),
+                ('<rect x="50" y="50" width="10" height="10"/><style xmlns="urn:x">.b{fill:none}</style><rect width="90" height="90" class="b"/>', "0 0 90 90"),
+                ('<text x="20" y="50" style="transform-box:fill-box;transform:translate(10px,0)">Hi</text>', "26.8 32.4 28.8 23.2"),
+                ('<symbol id="s"><rect width="60" height="60"/></symbol><symbol id="s"><rect width="9" height="9"/></symbol><use href="#s"/>', "0 0 60 60"),
+                ('<rect x="50" y="50" width="20" height="20" style="transform:scale(2);transform-origin:bottom 10px"/>', "100 100 40 40"),
+                ('<rect x="50" y="50" width="20" height="20" style="transform:scale(2);transform-origin:20px top"/>', "80 100 40 40"),
+                ('<text x="50" y="50" visibility="hidden" fill="none">aa<tspan visibility="visible" fill="red">Hi</tspan></text>', "46.8 32.4 52.8 23.2"),
+                ('<clipPath id="c"><rect width="50" height="50"/></clipPath><path clip-path="url(#c)" d="M10 10L99 99" stroke="red" stroke-width="9" vector-effect="non-scaling-stroke"/>', "6.81802 6.81802 43.182 43.182"),
+                ('<svg x="50" y="50" width="100" height="100"><clipPath id="c"><rect width="50%" height="50%"/></clipPath><rect width="100" height="100" clip-path="url(#c)"/></svg>', "50 50 50 50"),
+                ('<rect x="50" y="50" width="60" height="20" transform="rotate(90)" style="transform-box:fill-box;transform-origin:center;translate:10px"/>', "80 30 20 60"),
+        ):
+            self.assertCrops(body, expected, root='viewBox="0 0 200 200"')
+
+    def test_crop_writes_down_shares_of_the_canvas(self):
+        square, linked = '<rect x="50" y="50" width="20" height="20" fill="url(#g)"/>', '<linearGradient id="a" gradientUnits="userSpaceOnUse"/>'
+        for body, kept in (
+                ('<radialGradient id="g" gradientUnits="userSpaceOnUse"/>', 'cx="50" cy="50" r="50"'), ('<linearGradient id="g" gradientUnits="userSpaceOnUse" x1="10%" x2="9"/>', 'x1="10" x2="9" y1="0" y2="0"'),
+                (linked + '<linearGradient id="g" href="#a" x1="40%"/>', 'href="#a" x1="40" y1="0" x2="100" y2="0"'), ('<linearGradient id="g" x1="10%"/>', 'id="g" x1="10%" />'),
+                ('<pattern id="g" patternUnits="userSpaceOnUse" width="10%" height="5%"><rect width="4%" height="9"/></pattern>', 'width="10" height="5"><rect width="4" height="9"'),
+                ('<mask id="m" maskUnits="userSpaceOnUse"><rect width="100%" height="100%"/></mask>', 'x="-10" y="-10" width="120" height="120"><rect width="100" height="100"'),
+                ('<mask id="m" maskContentUnits="objectBoundingBox"><rect width="50%" height="1"/></mask>', '<rect width="50%" height="1"'),
+                ('<filter id="f"><feFlood x="45%"/></filter>', '<feFlood x="45"'), ('<symbol id="s"><rect width="50%" height="9"/></symbol>', '<rect width="50%" height="9"')):
+            self.assertIn(kept, self.assertCrops(body + square, "50 50 20 20"))
+        spin = '<style>@keyframes z{to{fill:red}}</style><rect x="50" y="50" width="20" height="20" style="transform-origin:center"/>'
+        self.assertIn("transform-origin:50px 50px!important", self.assertCrops(spin, "50 50 20 20"))
+        self.assertIn("width:25px!important", self.assertCrops('<style>a:hover{fill:red}.b{width:25%}</style><rect class="b" height="9"/>', "0 0 25 9"))
+        self.assertNotIn("important", self.assertCrops('<style>@media print{.b{width:25%}}</style><rect class="b" width="9" height="9"/>', "0 0 25 9"))
+        self.assertIn('width="50%"', self.assertCrops('<defs><rect id="r" width="50%" height="9"/></defs><svg width="50" height="50"><use href="#r"/></svg>', "0 0 25 9"))
+        # nobody knows how large this canvas is, so its shares stay
+        self.assertIn('width="100%" height="100%"', self.assertCrops('<rect width="100%" height="100%"/><circle cx="150" cy="150" r="9"/>', "0 0 159 159", root='width="100%" height="100%"'))
+        self.assertCrops('<rect x="1234567" width="5" height="5"/>', "1234567 0 5 5")
+
+    def test_crop_reads_every_transform_function(self):
+        for css, expected in (("scale3d(2,3,1)", "0 0 20 30"), ("skewX(45deg)", "0 0 20 10"), ("skewY(50grad)", "0 0 10 20"), ("skew(45deg,45deg)", "0 0 20 20"), ("translateY(5px) translateZ(9px)", "0 5 10 10"),
+                              ("rotate(100grad)", "-10 0 10 10"), ("rotateZ(1.5707963267949rad)", "-10 0 10 10"), ("rotate(1e999deg)", "0 0 10 10")):
+            self.assertCrops(f'<rect width="10" height="10" style="transform:{css}"/>', expected)
+        for body in (f'<rect width="{size}" height="9"/>' for size in ("calc(1px + 1%)", "10ex", "5vw")):
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, "size that cannot be measured"):
+                adapter._crop_svg(f'<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>', 0)
+        with self.assertRaisesRegex(ValueError, "depends on the font"):
+            adapter._crop_svg('<svg xmlns="http://www.w3.org/2000/svg"><text style="transform:scale(2);transform-box:fill-box">Hi</text></svg>', 0)
+
+    def test_crop_is_quick_on_repeated_work(self):
+        clip = '<clipPath id="c"><path d="M0 0' + "l1 1 2 -1" * 2500 + 'z"/></clipPath>' + '<rect width="9" height="9" clip-path="url(#c)"/>' * 2000
+        boxes = '<g style="transform:rotate(1deg);transform-box:fill-box">' * 40 + '<rect width="9" height="9"/>' + "</g>" * 40
+        for body in clip, boxes, f"<style>{'@font-face ' * 20000}</style>", f"<style>{'@keyframes x{' * 20000}</style>":
+            started = time.monotonic()
+            adapter._crop_svg(f'<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>', 0)
+            self.assertLess(time.monotonic() - started, 5)
 
     def test_colors_in_a_style_block(self):
         with open(self.svg, "w", encoding="utf-8") as f:

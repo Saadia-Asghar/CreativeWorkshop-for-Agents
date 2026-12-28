@@ -82,6 +82,19 @@ class Adapter(unittest.TestCase):
                 traced.append(f.read())
         self.assertEqual(*traced)
 
+    def test_pictures_with_the_wrong_extension_are_traced(self):
+        settings = {"palette": "color", "curves": "polygon", "ignore_specks": 4, "color_detail": 6}
+        picture = Image.new("RGB", (60, 40), "white")
+        picture.paste((200, 0, 0), (10, 10, 40, 30))
+        for name, fmt in (("a.png", "PNG"), ("webp.png", "WEBP"), ("png.jpg", "PNG"), ("gif.png", "GIF"), ("bmp.webp", "BMP")):
+            with self.subTest(name=name):
+                path = os.path.join(self.tmp, name)
+                picture.save(path, fmt, **({"lossless": True} if fmt == "WEBP" else {}))
+                out = self.invoke("image.vectorize.trace@1", settings, self.tmp, path)["result"]["outputs"]["vector"]
+                self.assertEqual((out["props"]["width"], out["props"]["height"]), (60, 40))
+                with open(out["path"], encoding="utf-8") as f:
+                    self.assertIn('fill="#C80000"', f.read())
+
     def test_unsupported_capability_is_an_error_not_a_crash(self):
         self.assertEqual(self.invoke("image.adjust.invert@1", {}, self.tmp)["error"]["data"]["code"], "provider.unsupported")
 

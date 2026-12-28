@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import typst
+
 ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "adapter.py")
 
 
@@ -45,6 +47,58 @@ class TypstTests(unittest.TestCase):
         }})[0]["result"]["outputs"]["document"]
         with open(pdf2["path"], "rb") as f:
             self.assertTrue(f.read(5).startswith(b"%PDF-"))
+
+    def test_right_to_left_text_starts_on_the_right(self):
+        mark = "#box[#context [#metadata(here().position().x.pt()) <at>]]"
+        hebrew, urdu, arabic = "שלום עולם " * 3, "یہ اردو ہے " * 3, "مرحبا بالعالم " * 3
+        for text, side in ((hebrew, "right"), (urdu + " PDF", "right"), (arabic, "right"), ("Hello, a word of Hebrew: " + hebrew[:4], "left"),
+                           ('#set par(justify: true) // a remark in English\n#link("https://example.com")[' + urdu + "]\n\n" + urdu, "right"),
+                           ("2026", "left"), (hebrew + "`src/*.py` " + "Plain English words. " * 9, "left"),
+                           (hebrew[:4] + '#text("Plain English words in a string")', "left"), (f'#text("{urdu}")', "right"),
+                           (urdu + "\n```py\nfor name in names: print(name)\n```\n$ sum x_i dot alpha $\n", "right"), (f'{urdu} {urdu}\n\n#set text(lang: "en")\nHi', "left")):
+            with self.subTest(text=text):
+                with open(self.txt, "w", encoding="utf-8") as f:
+                    f.write(text.rpartition("\n")[0] + "\n" + mark + text.rpartition("\n")[2])
+                res = self.call({"method": "invoke", "params": {
+                    "capability": "document.generate.typeset@1", "settings": {},
+                    "inputs": {"text": {"path": self.txt, "format": "txt"}}, "output_dir": self.tmp}})[0]
+                self.assertIn("result", res)
+                at = json.loads(typst.query(os.path.join(self.tmp, "source.typ"), "<at>", field="value", one=True))
+                self.assertAlmostEqual(at, 595.28 - 56.69 if side == "right" else 56.69, delta=1)
+
+    def test_right_to_left_data_mirrors_the_template(self):
+        for data, lang in (({"title": "رپورٹ", "نام": "چائے"}, "ur"), ({"title": "דוח", "שם": "תה"}, "he"),
+                           ({"title": "گزارش", "نام": "علی"}, "fa"), ({"title": "تقرير", "rows": "علي وأحمد"}, "ar"),
+                           ({"title": "Report", "subtitle": "تقرير كامل باللغة العربية عن الورشة الأسبوعية"}, "ar"),
+                           ({"title": "דוח קיץ", "subtitle": "Detailed report and summary for the project"}, None),
+                           ({"title": "Report", "name": "שלום"}, None)):
+            with self.subTest(lang=lang):
+                with open(self.data, "w", encoding="utf-8") as f:
+                    json.dump(data, f)
+                res = self.call({"method": "invoke", "params": {
+                    "capability": "document.generate.from-template@1", "settings": {},
+                    "inputs": {"data": {"path": self.data, "format": "json"}}, "output_dir": self.tmp}})[0]
+                self.assertIn("result", res)
+                with open(os.path.join(self.tmp, "template.typ"), encoding="utf-8") as f:
+                    found = f.read()
+                self.assertEqual("lang:" in found, bool(lang))
+                self.assertIn(f'lang: "{lang}"' if lang else "size: 11pt", found)
+
+    def test_numbers_in_right_to_left_data_are_not_turned_around(self):
+        with open(self.data, "w", encoding="utf-8") as f:
+            json.dump({"title": "رسید", "subtitle": "0300 1234567", "فون": "092 12345", "نام": "علی 2", "رقم": -5}, f)
+        self.call({"method": "invoke", "params": {
+            "capability": "document.generate.from-template@1", "settings": {},
+            "inputs": {"data": {"path": self.data, "format": "json"}}, "output_dir": self.tmp}})
+        with mock.patch.object(sys, "path", [os.path.dirname(ADAPTER), *sys.path]):
+            import adapter
+        with mock.patch.object(adapter.typst, "compile", return_value=b"") as compiled:
+            adapter.from_template(self.data, {}, self.tmp)
+        values = compiled.call_args.kwargs["sys_inputs"].values()
+        self.assertEqual(compiled.call_args.kwargs["sys_inputs"]["1"], "\u20660300 1234567\u2069")
+        self.assertIn("\u2066092 12345\u2069", values)
+        self.assertIn("\u2066-5\u2069", values)
+        self.assertIn("علی 2", values)
 
     def test_template_values_keep_their_json_spelling(self):
         with open(self.data, "w", encoding="utf-8") as f:

@@ -205,7 +205,7 @@ def utility(item, contract, command=None):
              f'({"optional" if port.get("optional") else "required"})</li>'
              for name, port in contract["inputs"].items() if not port.get("primary")]
     for key, rule in (contract.get("settings") or {}).items():
-        choices = rule.get("enum") or [rule["type"]]
+        choices = rule.get("enum") or [rule.get("type", "value")]
         hint = " | ".join(map(str, choices))
         if "minimum" in rule and "maximum" in rule:
             hint += f' from {rule["minimum"]} to {rule["maximum"]}'
@@ -252,7 +252,8 @@ def example_problem(example, contract, types):
     source, *options = shlex.split(example)
     inputs, settings = contract["inputs"], contract.get("settings") or {}
     files = {name: source for name, port in inputs.items() if port.get("primary")}
-    kinds = {"string": (str,), "boolean": (bool,), "integer": (int,), "number": (int, float)}
+    kinds = {"string": (str,), "boolean": (bool,), "integer": (int,), "number": (int, float),
+             "array": (list,), "object": (dict,)}
     for flag, text in zip(options[::2], options[1::2] + [""]):
         name = flag.removeprefix("--").replace("-", "_")
         rule = settings.get(name)
@@ -261,9 +262,16 @@ def example_problem(example, contract, types):
         elif rule is None:
             return f"has no {flag} setting"
         else:
-            value = text if rule["type"] == "string" else yaml.safe_load(text)
-            if type(value) not in kinds[rule["type"]] or value not in rule.get("enum", [value]) \
-                    or "minimum" in rule and value < rule["minimum"] or "maximum" in rule and value > rule["maximum"]:
+            kind = rule.get("type")
+            try:
+                value = text if kind == "string" else yaml.safe_load(text)
+            except yaml.YAMLError:
+                return f"does not accept {flag} {text}"
+            if ((kind in kinds and type(value) not in kinds[kind])
+                    or value not in rule.get("enum", [value])
+                    or ("minimum" in rule or "maximum" in rule) and type(value) not in (int, float)
+                    or "minimum" in rule and not value >= rule["minimum"]
+                    or "maximum" in rule and not value <= rule["maximum"]):
                 return f"does not accept {flag} {text}"
     for name, port in inputs.items():
         if name not in files:
