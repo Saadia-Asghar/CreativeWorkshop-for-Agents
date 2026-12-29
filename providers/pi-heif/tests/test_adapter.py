@@ -15,10 +15,12 @@ hdr-hlg.heic   of 1,000 nits. The same with the HLG curve
 import io
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 
 from PIL import ExifTags, Image
 
@@ -211,6 +213,39 @@ class FromHeic(unittest.TestCase):
         for kind in ("jpg", "png"):
             image, _ = self.convert(self.save("ink.heic", data.getvalue()), format=kind)
             self.assertEqual((image.mode, image.info.get("icc_profile")), ("RGB", None))
+
+    def test_a_png_that_names_its_see_through_colour(self):
+        """Such a PNG has no transparency of its own: one gray or colour, given with the bits of the file, is clear."""
+        def part(name, data):
+            return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
+        for bits, colours, row, key, kept in (
+                (8, 2, bytes((1, 2, 3, 200, 25, 10)), (200, 25, 10), (1, 2, 3)),
+                (16, 2, struct.pack(">6H", 0x4000, 0, 0, 0x8034, 1, 2), (0x8034, 1, 2), (64, 0, 0)),
+                (1, 0, b"\x40", (1,), (0, 0, 0)),
+                (2, 0, b"\x60", (2,), (85, 85, 85)),
+                (4, 0, b"\x5a", (10,), (85, 85, 85)),
+                (8, 0, b"\x05\x0a", (10,), (5, 5, 5)),
+                (16, 0, struct.pack(">2H", 0x8080, 0x8081), (0x8081,), (128, 128, 128))):
+            data = (b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">IIBBBBB", 2, 1, bits, colours, 0, 0, 0))
+                    + part(b"tRNS", struct.pack(f">{len(key)}H", *key)) + part(b"IDAT", zlib.compress(b"\0" + row))
+                    + part(b"IEND", b""))
+            with self.subTest(bits=bits, colours=len(key)):
+                path = self.save("key.heic", data)
+                image = self.convert(path, format="png")[0].convert("RGBA")
+                self.assertEqual(image.getpixel((0, 0)), (*kept, 255))
+                self.assertEqual(image.getpixel((1, 0))[3], 0)
+                paper = self.convert(path, format="jpg", quality=100)[0]
+                self.assertEqual(paper.mode, "RGB")
+        exif = Image.Exif()
+        exif[ExifTags.Base.Orientation] = 3         # and it is turned together with the picture
+        photo = Image.new("RGB", (32, 16), (200, 25, 10))
+        photo.paste("blue", (0, 0, 16, 16))
+        data = io.BytesIO()
+        photo.save(data, "PNG", transparency=(200, 25, 10), exif=exif)
+        path = self.save("turned-key.heic", data.getvalue())
+        image, _ = self.convert(path, format="png")
+        self.assertEqual((image.getpixel((4, 8))[3], image.getpixel((24, 8))), (0, (0, 0, 255, 255)))
+        self.assert_near(self.convert(path)[0].getpixel((4, 8)), (255, 255, 255))
 
     def test_no_text_is_left_when_details_are_not_wanted(self):
         photo = Image.new("RGB", (32, 32), "red")

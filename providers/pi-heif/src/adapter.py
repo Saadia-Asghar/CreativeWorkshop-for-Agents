@@ -115,12 +115,33 @@ def _open_heic(path):
     return picture, photo.info.get("icc_profile"), photo.info.get("exif"), len(file)
 
 
+def _without_key(image, stored):
+    """The picture with real transparency, if it is a PNG that names one gray or colour as the see-through one.
+
+    The PNG gives it as stored in the file, with 2, 4 or 16 bits, and Pillow opens those pictures with 8 bits.
+    """
+    key = image.info.get("transparency")
+    if key is None or image.mode not in ("L", "RGB", "I;16"):
+        return image
+    pixels = np.asarray(image)
+    if image.mode == "RGB":
+        key = [value >> 8 for value in key] if stored == "RGB;16B" else key
+        alpha = ~(pixels == np.array(key)).all(2)
+    else:
+        alpha = pixels != key * {"L;2": 85, "L;4": 17}.get(stored, 1)
+    if image.mode == "I;16":
+        pixels = (pixels / 257 + 0.5).astype(np.uint8)
+    return Image.fromarray(np.dstack([pixels, alpha * np.uint8(255)]))
+
+
 def _open_other(path):
     """A photo that only has the name of a HEIC file, as some apps save a JPEG under the old name."""
     try:
         with Image.open(path, formats=("JPEG", "PNG", "WEBP", "AVIF", "TIFF")) as image:
+            stored = image.tile[0].args if image.format == "PNG" and image.tile else None
             image.load()
             icc, exif = image.info.get("icc_profile"), image.getexif()
+            image = _without_key(image, stored)
             turn = {2: 0, 3: 3, 4: 1, 5: 5, 6: 4, 7: 6, 8: 2}.get(exif.pop(ExifTags.Base.Orientation, 1))
             picture = image if turn is None else image.transpose(Image.Transpose(turn))
             if picture.mode.startswith("I;16"):
