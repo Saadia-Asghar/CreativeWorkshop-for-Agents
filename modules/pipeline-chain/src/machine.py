@@ -240,6 +240,7 @@ class Pipeline:
             if want not in ("Any", got):
                 converters = [b["id"] for b in self.registry.search(input_type=got, output_type=want)]
                 raise _error("wire.type-mismatch", f"{block['id']} expects {want}, but receives {got}",
+                             OPEN_FIRST[got] if want == "Image" and got in OPEN_FIRST else
                              f"add {converters[0]} before it" if converters else
                              f"nothing converts {got} to {want} yet", here)
 

@@ -235,7 +235,8 @@ class FromHeic(unittest.TestCase):
                 self.assertEqual(image.getpixel((0, 0)), (*kept, 255))
                 self.assertEqual(image.getpixel((1, 0))[3], 0)
                 paper = self.convert(path, format="jpg", quality=100)[0]
-                self.assertEqual(paper.mode, "RGB")
+                self.assertEqual(paper.mode, "RGB" if colours or bits == 1 else "L")
+                self.assert_near(paper.convert("RGB").getpixel((1, 0)), (255,) * 3, 60)     # two pixels of one JPEG block
         exif = Image.Exif()
         exif[ExifTags.Base.Orientation] = 3         # and it is turned together with the picture
         photo = Image.new("RGB", (32, 16), (200, 25, 10))

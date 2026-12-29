@@ -284,6 +284,7 @@ class Tools(unittest.TestCase):
                     ("image.composite.overlay", ["photo.png"], {"overlay_path": raw}),
                     ("image.composite.mask", ["photo.png"], {"mask_path": raw}),
                     ("image.analyze.compare", ["photo.png"], {"reference": raw}),
+                    ("image.color.match", ["photo.png"], {"reference": raw}),
                 ):
                     data, error = self.call(method, target=target, files=files, settings=settings)
                     self.assertTrue(error)

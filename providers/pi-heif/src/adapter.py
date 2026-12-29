@@ -118,7 +118,8 @@ def _open_heic(path):
 def _without_key(image, stored):
     """The picture with real transparency, if it is a PNG that names one gray or colour as the see-through one.
 
-    The PNG gives it as stored in the file, with 2, 4 or 16 bits, and Pillow opens those pictures with 8 bits.
+    The PNG gives it as stored in the file, with 2, 4 or 16 bits, and Pillow opens those pictures with 8 bits. Of 16 bits
+    for each of three colours only the upper 8 are left to compare.
     """
     key = image.info.get("transparency")
     if key is None or image.mode not in ("L", "RGB", "I;16"):
@@ -188,8 +189,9 @@ def convert(path, settings, out_dir):
     picture, icc, exif, pictures = (_open_heic if heic else _open_other)(path)
     kind = "png" if settings.get("format") == "png" else "jpg"
     if kind == "jpg" and picture.mode in ("RGBA", "LA"):
-        paper = Image.new("RGB", picture.size, "white")
-        paper.paste(picture.convert("RGB"), mask=picture.getchannel("A"))
+        plain = picture.mode[:-1]           # a gray picture stays gray, as its profile is for gray
+        paper = Image.new(plain, picture.size, "white")
+        paper.paste(picture.convert(plain), mask=picture.getchannel("A"))
         picture = paper
     options = {"icc_profile": icc} if icc else {}
     if exif and settings.get("keep_details", True):
