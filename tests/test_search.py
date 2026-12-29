@@ -16,6 +16,8 @@ FIRST = {
     "resize a photo": "image.geometry.resize",
     "convert nef to png": "image.format.develop-raw",
     "develop raw photo": "image.format.develop-raw",
+    "convert heic to jpg": "image.format.open-heic",
+    "open iphone photo": "image.format.open-heic",
     "make image smaller": ("image.geometry.resize", "image.compress.optimize", "image.compress.lossy",
                            "image.web.hero-compress", "image.compress.web-budget"),
     "merge pdfs": "document.pdf.merge",
