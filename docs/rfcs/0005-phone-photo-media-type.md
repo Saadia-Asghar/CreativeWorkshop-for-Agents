@@ -15,13 +15,13 @@ Register `PhonePhoto` in the image domain, with HEIC as its interchange format a
 
 `image.format.open-heic@1` accepts a `PhonePhoto` and returns an `Image`, a JPEG or a PNG. All other image utilities stay as they are and require an `Image`.
 
-Pipelines already refuse a `RawImage` where an `Image` is needed and name `image.format.develop-raw` as the first step. The same check, at the same places, covers `PhonePhoto` and names `image.format.open-heic`. This is the only change to the engine. The step is not added by itself, because it has choices, such as JPEG or PNG and whether the place where the photo was taken stays in the file.
+Pipelines already refuse a `RawImage` at the main input of an image utility and at settings that hold the path of another picture, such as `overlay_path`, and name `image.format.develop-raw` as the first step. The same check covers `PhonePhoto` and names `image.format.open-heic`. Other typed picture inputs, such as `reference` of `image.color.match`, refuse both types too, but suggest an unrelated tool today. They get the same guidance. These are the only changes to the engine. The step is not added by itself, because it has choices, such as JPEG or PNG and whether the place where the photo was taken stays in the file.
 
 ## Compatibility
 
 No media type claims these extensions today, so no file that is recognized now changes its type. No utility contract changes and no `@2` is needed.
 
-A HEIC file passed to an `Image` input is refused today as a file of unknown type, and stays refused with a better message. A tool that accepts `Any` receives it as before.
+A HEIC file at an `Image` input is refused today because its type is unknown, and stays refused with a better message. As the path in a setting such as `overlay_path`, it is only noticed today when the tool runs and cannot read it. Then it is refused before anything runs. A tool that accepts `Any` receives it as before.
 
 ## Alternatives
 
