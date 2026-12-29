@@ -124,6 +124,9 @@ Contract changes (an existing utility, a media type, the engine) start with an [
 .cw/envs/<tool>/bin/python -I providers/<tool>/tests/test_adapter.py
 ```
 
+`.venv/bin/python conformance/tool_tests.py --jobs 4` runs the tests of every tool, four at a time.
+Prepare them first with `bin/cw add <tool>`.
+
 | Rule | Why |
 |---|---|
 | Contracts and recipes never name a tool | people ask for *what*, not *which tool* |

@@ -876,6 +876,136 @@ class PyMuPdfTests(AdapterTestCase):
             self.assertIn("document.pdf.decrypt", reply["error"]["message"])
 
 
+class PreflightTests(AdapterTestCase):
+    def request(self, path, **settings):
+        return {"method": "invoke", "params": {
+            "capability": "document.pdf.preflight@1", "settings": settings,
+            "inputs": {"document": {"path": path}}, "output_dir": self.tmp,
+        }}
+
+    def report(self, path, **settings):
+        result = self.call(self.request(path, **settings))[0]
+        self.assertIn("result", result)
+        out = result["result"]["outputs"]["report"]
+        self.assertEqual(out["format"], "json")
+        with open(out["path"], encoding="utf-8") as stream:
+            report = json.load(stream)
+        self.assertEqual(out["props"]["pages"], len(report["pages"]))
+        self.assertEqual(out["props"]["pages_with_issues"], len(report["pages_with_issues"]))
+        return report
+
+    def test_print_proof_flags_only_the_wider_sheet_and_reports_each_reason(self):
+        path = os.path.join(os.path.dirname(__file__), "fixtures", "preflight.pdf")
+        report = self.report(path, min_bleed_mm=3)
+        self.assertEqual(report["pages_with_issues"], [2])
+        first, second = report["pages"]
+        self.assertEqual(first["issues"], [])
+        self.assertEqual({issue["code"] for issue in second["issues"]},
+                         {"font_not_embedded", "insufficient_bleed", "low_image_dpi", "page_size_mismatch"})
+
+    def test_checks_each_placement_including_a_rotated_stretched_copy(self):
+        path = os.path.join(self.tmp, "placements.pdf")
+        with fitz.open() as doc:
+            page = doc.new_page()
+            picture = io.BytesIO()
+            Image.new("RGB", (300, 150), "green").save(picture, "PNG")
+            ref = page.insert_image((0, 0, 72, 36), stream=picture.getvalue())
+            page.insert_image((100, 0, 172, 72), xref=ref, rotate=90, keep_proportion=False)
+            doc.save(path)
+        page = self.report(path)["pages"][0]
+        self.assertEqual(page["image_count"], 2)
+        self.assertEqual(len(page["issues"]), 1)
+        issue = page["issues"][0]
+        self.assertEqual((issue["code"], issue["image"]), ("low_image_dpi", 2))
+        self.assertEqual(issue["dpi"], [300, 150])
+        self.assertEqual(self.report(path, min_dpi=150)["pages_with_issues"], [])
+
+    def test_distinguishes_embedded_fonts_and_keeps_the_source_unchanged(self):
+        path = os.path.join(self.tmp, "fonts.pdf")
+        with fitz.open() as doc:
+            page = doc.new_page()
+            page.insert_text((30, 60), "embedded", fontname="sample",
+                             fontfile=os.path.join(ROOT, "conformance", "fixtures", "font", "sample.ttf"))
+            page = doc.new_page()
+            page.insert_text((30, 60), "Standard font", fontname="helv")
+            doc.save(path)
+        with open(path, "rb") as stream:
+            original = stream.read()
+        report = self.report(path)
+        self.assertEqual(report["pages_with_issues"], [2])
+        one, two = report["pages"]
+        self.assertTrue(one["fonts"][0]["embedded"])
+        self.assertEqual(two["issues"], [{"code": "font_not_embedded", "font": "Helvetica"}])
+        self.assertEqual(report, self.report(path))
+        with open(path, "rb") as stream:
+            self.assertEqual(stream.read(), original)
+
+    def test_checks_each_edge_and_compares_finished_page_sizes(self):
+        path = os.path.join(self.tmp, "flyer.pdf")
+        with fitz.open() as doc:
+            for left in (0, 8):
+                page = doc.new_page(width=220, height=320)
+                page.set_trimbox(fitz.Rect(10, 10, 210, 310))
+                page.set_bleedbox(fitz.Rect(left, 0, 220, 320))
+            doc.new_page(width=200, height=300)
+            doc.new_page(width=250, height=300)
+            doc.save(path)
+        self.assertEqual(self.report(path)["pages_with_issues"], [4])
+        report = self.report(path, min_bleed_mm=3)
+        self.assertEqual(report["pages_with_issues"], [2, 3, 4])
+        first, second, third, last = report["pages"]
+        self.assertEqual(first["trim_size_mm"], third["trim_size_mm"])
+        self.assertEqual(second["issues"], [{"code": "insufficient_bleed", "edges": ["left"]}])
+        self.assertAlmostEqual(second["bleed_mm"]["left"], 0.706, places=3)
+        self.assertEqual({i["code"] for i in third["issues"]}, {"missing_trim_box", "missing_bleed_box"})
+        self.assertIn("page_size_mismatch", [i["code"] for i in last["issues"]])
+
+    def test_rotation_user_units_and_crop_origin_are_respected(self):
+        path = os.path.join(self.tmp, "scaled.pdf")
+        with fitz.open() as doc:
+            doc.new_page(width=680, height=540)
+            page = doc.new_page()
+            for key, value in (("MediaBox", "[10 10 310 410]"), ("CropBox", "[20 60 290 400]"),
+                               ("UserUnit", "2"), ("Rotate", "90")):
+                doc.xref_set_key(page.xref, key, value)
+            doc.save(path)
+        report = self.report(path)
+        self.assertEqual(report["pages_with_issues"], [])
+        first, rotated = report["pages"]
+        self.assertEqual(first["trim_size_mm"], rotated["trim_size_mm"])
+
+    def test_invalid_and_crossed_boxes_are_reported_even_without_a_bleed_target(self):
+        path = os.path.join(self.tmp, "bad-boxes.pdf")
+        with fitz.open() as doc:
+            page = doc.new_page(width=200, height=300)
+            doc.xref_set_key(page.xref, "TrimBox", "[10 10 190 290]")
+            doc.xref_set_key(page.xref, "BleedBox", "[-1 0 200 275]")
+            page = doc.new_page()
+            doc.xref_set_key(page.xref, "TrimBox", "[20 20 20 90]")
+            doc.xref_set_key(page.xref, "BleedBox", "[20 20]")
+            doc.save(path)
+        first, second = self.report(path)["pages"]
+        self.assertIn({"code": "box_outside_media", "box": "BleedBox"}, first["issues"])
+        self.assertIn({"code": "trim_outside_bleed", "edges": ["top"]}, first["issues"])
+        self.assertIsNone(second["trim_size_mm"])
+        self.assertEqual(second["issues"], [{"code": "invalid_box", "box": "TrimBox"},
+                                             {"code": "invalid_box", "box": "BleedBox"}])
+
+    def test_rejects_invalid_inputs_and_can_continue_after_errors(self):
+        locked = os.path.join(self.tmp, "locked.pdf")
+        with fitz.open(PDF) as doc:
+            doc.save(locked, encryption=fitz.PDF_ENCRYPT_AES_256, user_pw="test", owner_pw="owner")
+        bad = os.path.join(self.tmp, "bad.pdf")
+        with open(bad, "wb") as stream:
+            stream.write(b"not a PDF")
+        replies = self.call(self.request(locked), self.request(bad), self.request(PDF, min_dpi=0),
+                            self.request(PDF, min_bleed_mm=-1), self.request(PDF))
+        self.assertIn("document.pdf.decrypt", replies[0]["error"]["message"])
+        for reply in replies[:-1]:
+            self.assertEqual(reply["error"]["data"]["code"], "provider.failed")
+        self.assertIn("result", replies[-1])
+
+
 class ImposeTests(AdapterTestCase):
     def request(self, source, *, out_dir=None, **settings):
         return {"method": "invoke", "params": {

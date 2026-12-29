@@ -72,6 +72,8 @@ FIRST = {
     "render a 3d model": ("3d.render.still", "3d.render.turntable"),
     "3d model thumbnail": "3d.render.still",
     "turntable video": "3d.render.turntable",
+    "unwrap a 3d model": "3d.uv.unwrap",
+    "paint a 3d model": "3d.uv.unwrap",
     "fix stl for printing": ("3d.print.ready-mesh", "3d.mesh.repair"),
     "crop image": "image.geometry.crop",
     "upscale image": "image.enhance.upscale",

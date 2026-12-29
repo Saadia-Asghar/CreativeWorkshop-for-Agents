@@ -111,6 +111,7 @@ bindings:
   - video.timeline.loop@1
   - video.timeline.reverse@1
   - video.timeline.replace-range@1
+  - video.timeline.slideshow@1
   - video.timeline.slow-motion@1
   - video.timeline.cut-out@1
   - video.timeline.freeze-frame@1
