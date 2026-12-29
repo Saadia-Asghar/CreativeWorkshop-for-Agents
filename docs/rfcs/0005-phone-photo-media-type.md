@@ -13,7 +13,7 @@ The image tools here cannot simply start to read it. Most of them open pictures 
 
 Register `PhonePhoto` in the image domain, with HEIC as its interchange format and the extensions `heic`, `heif` and `hif`. As with `RawImage` (RFC 0004), the extension tells the kind of file, and the tool that opens it checks what is inside.
 
-`image.format.open-heic@1` accepts a `PhonePhoto` and returns an `Image`, a JPEG or a PNG. All other image utilities stay as they are and require an `Image`.
+`image.format.open-heic@1` accepts a `PhonePhoto`. Its output has the media type `Image`, and its setting `format` says whether the file is written as JPEG or PNG. All other image utilities stay as they are and require an `Image`.
 
 Pipelines already refuse a `RawImage` at the main input of an image utility and at settings that hold the path of another picture, such as `overlay_path`, and name `image.format.develop-raw` as the first step. The same check covers `PhonePhoto` and names `image.format.open-heic`. Other typed picture inputs, such as `reference` of `image.color.match`, refuse both types too, but suggest an unrelated tool today. They get the same guidance. These are the only changes to the engine. The step is not added by itself, because it has choices, such as JPEG or PNG and whether the place where the photo was taken stays in the file.
 
@@ -22,6 +22,16 @@ Pipelines already refuse a `RawImage` at the main input of an image utility and 
 No media type claims these extensions today, so no file that is recognized now changes its type. No utility contract changes and no `@2` is needed.
 
 A HEIC file at an `Image` input is refused today because its type is unknown, and stays refused with a better message. As the path in a setting such as `overlay_path`, it is only noticed today when the tool runs and cannot read it. Then it is refused before anything runs. A tool that accepts `Any` receives it as before.
+
+## Earlier decision
+
+The taxonomy notes in `docs/research/image.md` say that HEIC should extend the Pillow implementation of `image.format.convert`, and not get a utility of its own. This RFC replaces that part of the notes, for these reasons:
+
+- `image.format.convert` takes an `Image`. To let it take HEIC, `Image` itself would have to include HEIC, and then every image utility accepts files that only one of them can open.
+- A HEIC photo needs decisions that a change of format does not have, such as whether the place stays in the file and what happens to HDR.
+- The decoder brings LGPL libraries. As a tool of its own, it stays out of the environment that most image utilities share.
+
+The notes were written before RFC 0004, which settled the same question for RAW photos in this way. If this RFC is accepted, #700 changes the notes to match.
 
 ## Alternatives
 
