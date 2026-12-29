@@ -1707,7 +1707,22 @@ def _optimize_svg(svg_text, options):
                 for name in re.findall(r"[\w-]+", elem.getAttribute(attr)))
     if used & named:
         options.shorten_ids = False
-    optimized = scour_mod.scourString(svg_text, options=options)
+    # Scour drops fill="#000" and the like, because a shape has them anyway, unless a group around the shape sets
+    # another value. A colour can also reach a shape from the place where it is used, or from a style sheet.
+    # There the plain value is what holds that colour off, so it has to stay.
+    sheet = any(elem.localName == "style" and "".join(child.nodeValue or "" for child in elem.childNodes).strip()
+                for elem in elems)
+    if sheet:
+        options.style_to_xml = False        # as an attribute, a colour loses to the sheet that the style attribute beat
+        options.group_collapse = False      # rules such as "g > path" count on the groups
+    drop_defaults = scour_mod.removeDefaultAttributeValues
+    if sheet or any(elem.localName == "use" for elem in elems):
+        scour_mod.removeDefaultAttributeValues = lambda node, options, tainted=None: drop_defaults(
+            node, options, set(scour_mod.default_properties) if tainted is None else tainted)
+    try:
+        optimized = scour_mod.scourString(svg_text, options=options)
+    finally:
+        scour_mod.removeDefaultAttributeValues = drop_defaults
     if restore:
         optimized = optimized.replace(" xlink:href=", " href=").replace(f' xmlns:xlink="{_XLINK_NS}"', "", 1)
     return optimized

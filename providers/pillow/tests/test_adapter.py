@@ -3,6 +3,7 @@
     .cw/envs/pillow/bin/python -I providers/pillow/tests/test_adapter.py
 """
 import io
+import itertools
 import json
 import os
 import random
@@ -16,6 +17,9 @@ import zipfile
 import zlib
 
 from PIL import Image, ImageChops, ImageCms, ImageDraw, ImageEnhance, ImageOps, ImageStat
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_sheet_panels import SheetPanelsTest  # noqa: E402,F401
 
 ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "adapter.py")
 
@@ -53,6 +57,57 @@ class Adapter(unittest.TestCase):
         return self.call({"method": "invoke", "params": {"capability": capability, "settings": settings or {},
                           "inputs": {"image": {"path": path or self.rgba, "format": "png"}},
                           "output_dir": self.dir}})[0]
+
+    def test_phone_photos_with_a_second_picture_are_photos(self):
+        """Many phones put a depth map or a larger view behind the photo. That is no reason to refuse it."""
+        path = os.path.join(self.dir, "phone.jpg")
+        turned = Image.Exif()
+        turned[274] = 6
+        photo = Image.new("RGB", (60, 40), "red")
+        photo.paste("blue", (0, 0, 30, 40))
+        photo.save(path, "MPO", save_all=True, append_images=[Image.new("RGB", (30, 20), "lime")], exif=turned, quality=95)
+        with Image.open(path) as image:
+            self.assertEqual((image.format, image.n_frames), ("MPO", 2))
+        for capability, settings, size in (("image.geometry.resize", {"width": 20, "height": 30, "fit": "stretch"}, (20, 30)),
+                                           ("image.geometry.auto-orient", {}, (40, 60)),
+                                           ("image.format.convert", {"format": "webp", "quality": 95}, (40, 60)),
+                                           ("image.format.convert", {"format": "jpeg", "quality": 95}, (40, 60)),
+                                           ("image.compress.web-budget", {}, (40, 60))):
+            with self.subTest(capability, **settings):
+                reply = self.invoke(capability, settings, path)
+                self.assertNotIn("error", reply)
+                with Image.open(reply["result"]["outputs"]["image"]["path"]) as image:
+                    self.assertEqual((image.size, getattr(image, "n_frames", 1)), (size, 1))
+                    top, bottom = (image.convert("RGB").getpixel((size[0] // 2, y)) for y in (3, size[1] - 4))
+                self.assertGreater(top[2], 200)
+                self.assertGreater(bottom[0], 200)
+        properties = self.invoke("image.analyze.properties", {}, path)["result"]["outputs"]["properties"]["props"]
+        self.assertEqual(properties["source_format"], "jpeg")
+
+        # The two views of a stereo photo have the same size. One of them must not be dropped.
+        stereo = os.path.join(self.dir, "stereo.jpg")
+        photo.save(stereo, "MPO", save_all=True, append_images=[photo.transpose(Image.Transpose.FLIP_LEFT_RIGHT)])
+        for capability, settings in (("image.geometry.resize", {"width": 20, "height": 30, "fit": "stretch"}),
+                                     ("image.geometry.auto-orient", {}), ("image.compress.web-budget", {}),
+                                     ("image.format.convert", {"format": "webp", "quality": 95})):
+            with self.subTest("stereo", capability=capability):
+                self.assertIn("single-frame", self.invoke(capability, settings, stereo)["error"]["data"]["message"])
+
+        # Some programs cut the second picture off and leave the note about it.
+        with Image.open(stereo) as image, open(stereo, "rb") as f:
+            image.seek(1)
+            cut = f.read(image.offset)
+        with open(stereo, "wb") as f:
+            f.write(cut)
+        for capability in ("image.geometry.auto-orient", "image.compress.web-budget"):
+            with self.subTest("cut off", capability=capability):
+                self.assertNotIn("error", self.invoke(capability, {}, stereo))
+
+        # An animation still has frames to lose.
+        moving = os.path.join(self.dir, "moving.gif")
+        photo.save(moving, save_all=True, append_images=[Image.new("RGB", (60, 40), "lime")])
+        for capability in ("image.geometry.auto-orient", "image.compress.web-budget"):
+            self.assertIn("single-frame", self.invoke(capability, {}, moving)["error"]["data"]["message"])
 
     def test_slice_rejects_grids_that_need_empty_tiles(self):
         path = self.png("small.png", Image.new("RGB", (3, 2), "red"))
@@ -1066,6 +1121,44 @@ class Adapter(unittest.TestCase):
                 self.assertEqual(out["props"]["mode"], "RGB")
                 self.assertEqual(_open_copy(out["path"]).mode, "RGB")
 
+    def print_profile(self):
+        """A small profile of a printer whose inks are duller than plain arithmetic assumes."""
+        clut = bytearray()
+        for c, m, y, k in itertools.product((0, 1), repeat=4):      # the first ink changes slowest
+            clut += bytes((round(255 * (1 - k) * (1 - 0.25 * (c + m + y))), 128 + 50 * (m - c), 128 + 30 * (2 * y - c - m)))
+        ramp = bytes(range(256))
+        table = (b"mft1" + bytes(4) + bytes((4, 3, 2, 0)) + struct.pack(">9i", 65536, 0, 0, 0, 65536, 0, 0, 0, 65536)
+                 + ramp * 4 + bytes(clut) + ramp * 3)
+        table += bytes(-len(table) % 4)
+        tags = struct.pack(">I", 1) + struct.pack(">4sII", b"A2B0", 128 + 4 + 12, len(table))
+        header = (struct.pack(">I4sI4s4s4s", 128 + len(tags) + len(table), b"lcms", 0x02400000, b"prtr", b"CMYK", b"Lab ")
+                  + struct.pack(">6H", 2000, 1, 1, 0, 0, 0) + b"acsp" + bytes(28)
+                  + struct.pack(">3i", 63190, 65536, 54061) + bytes(48))
+        return header + tags + table
+
+    def test_cmyk_to_jpeg_reads_the_inks_through_their_profile_like_png(self):
+        for name, inks in (("cyan", (255, 0, 0, 0)), ("orange", (0, 140, 255, 0)), ("dark", (60, 40, 40, 160))):
+            path = os.path.join(self.dir, f"{name}.tif")
+            Image.new("CMYK", (16, 16), inks).save(path, icc_profile=self.print_profile())
+            shown = {}
+            for fmt in ("png", "jpeg", "webp"):
+                out = self.invoke("image.format.convert@1", {"format": fmt, "quality": 95}, path=path)["result"]["outputs"]["image"]
+                self.assertEqual(out["props"]["mode"], "RGB")
+                shown[fmt] = _open_copy(out["path"]).convert("RGB").getpixel((8, 8))
+            tiles = self.invoke("image.geometry.slice@1", {"columns": 1, "rows": 1, "format": "jpeg"}, path=path)
+            with zipfile.ZipFile(tiles["result"]["outputs"]["archive"]["path"]) as archive:
+                shown["tile"] = Image.open(io.BytesIO(archive.read(archive.namelist()[0]))).convert("RGB").getpixel((8, 8))
+            for fmt in ("jpeg", "webp", "tile"):
+                with self.subTest(inks=name, format=fmt):
+                    self.assertTrue(all(abs(a - b) <= 8 for a, b in zip(shown[fmt], shown["png"])), (shown[fmt], shown["png"]))
+        # Without a profile there is only the arithmetic, and a TIFF keeps its inks and their profile.
+        plain = os.path.join(self.dir, "plain.tif")
+        Image.new("CMYK", (16, 16), (255, 0, 0, 0)).save(plain)
+        out = self.invoke("image.format.convert@1", {"format": "jpeg", "quality": 95}, path=plain)["result"]["outputs"]["image"]
+        self.assertTrue(all(abs(a - b) <= 4 for a, b in zip(_open_copy(out["path"]).getpixel((8, 8)), (0, 255, 255))))
+        kept = _open_copy(self.invoke("image.format.convert@1", {"format": "tiff", "quality": 95}, path=path)["result"]["outputs"]["image"]["path"])
+        self.assertEqual((kept.mode, kept.info.get("icc_profile")), ("CMYK", self.print_profile()))
+
     def test_numbered_zip_frames_keep_numeric_order(self):
         frames = os.path.join(self.dir, "numbered.zip")
         colors = {1: (255, 0, 0, 255), 2: (0, 255, 0, 255), 10: (0, 0, 255, 255)}
@@ -2066,6 +2159,155 @@ class Adapter(unittest.TestCase):
         self.assertAlmostEqual(right - left, 413 + 2 * 44, delta=4)
         self.assertIsNone(ImageOps.invert(self.sheet(Image.new("RGB", (35, 45), "white"), cut_marks=False)[0].convert("L")).getbbox())
 
+
+    def _checkerboard(self, size=(120, 120), cell=4, c1=(30, 160, 220), c2=(230, 80, 40)):
+        im = Image.new("RGB", size, c1)
+        draw = ImageDraw.Draw(im)
+        for y in range(0, size[1], cell):
+            for x in range(0, size[0], cell):
+                if ((x // cell) + (y // cell)) % 2:
+                    draw.rectangle([x, y, x + cell - 1, y + cell - 1], fill=c2)
+        return im
+
+    def _region_stddev(self, im, box):
+        return sum(ImageStat.Stat(im.crop(box)).stddev[:3]) / 3.0
+
+    def test_tilt_shift_linear_keeps_focus_band_sharp_and_blurs_edges(self):
+        path = self.png("checker.png", self._checkerboard((120, 120)))
+        reply = self.invoke(
+            "image.filter.tilt-shift",
+            {"shape": "linear", "focus_y": 0.5, "band_width": 0.2, "falloff": 0.2,
+             "blur_radius": 8, "saturation": 1.0, "contrast": 1.0},
+            path,
+        )
+        out = _open_copy(reply["result"]["outputs"]["image"]["path"])
+        self.assertEqual(out.size, (120, 120))
+        sharp_center = self._region_stddev(out, (20, 52, 100, 68))
+        blurred_top = self._region_stddev(out, (20, 2, 100, 18))
+        blurred_bottom = self._region_stddev(out, (20, 102, 100, 118))
+        self.assertGreater(sharp_center, blurred_top * 2.5)
+        self.assertGreater(sharp_center, blurred_bottom * 2.5)
+
+    def test_tilt_shift_vertical_angle_and_shifted_focus(self):
+        path = self.png("checker_v.png", self._checkerboard((120, 120)))
+        reply = self.invoke(
+            "image.filter.tilt-shift",
+            {"shape": "linear", "focus_x": 0.2, "focus_y": 0.5, "angle": 90,
+             "band_width": 0.15, "falloff": 0.2, "blur_radius": 8,
+             "saturation": 1.0, "contrast": 1.0},
+            path,
+        )
+        out = _open_copy(reply["result"]["outputs"]["image"]["path"])
+        sharp_left = self._region_stddev(out, (16, 20, 32, 100))
+        blurred_right = self._region_stddev(out, (96, 20, 116, 100))
+        self.assertGreater(sharp_left, blurred_right * 2.5)
+
+    def test_tilt_shift_radial_keeps_spot_sharp_and_blurs_corners(self):
+        path = self.png("checker_r.png", self._checkerboard((120, 120)))
+        reply = self.invoke(
+            "image.filter.tilt-shift",
+            {"shape": "radial", "focus_x": 0.5, "focus_y": 0.5, "band_width": 0.2,
+             "falloff": 0.2, "blur_radius": 8, "saturation": 1.0, "contrast": 1.0},
+            path,
+        )
+        out = _open_copy(reply["result"]["outputs"]["image"]["path"])
+        sharp_spot = self._region_stddev(out, (50, 50, 70, 70))
+        for corner in ((2, 2, 20, 20), (100, 2, 118, 20), (2, 100, 20, 118), (100, 100, 118, 118)):
+            with self.subTest(corner=corner):
+                self.assertGreater(sharp_spot, self._region_stddev(out, corner) * 2.5)
+
+    def test_tilt_shift_zero_blur_and_neutral_tone_is_identity(self):
+        src = self._checkerboard((64, 48))
+        path = self.png("id.png", src)
+        reply = self.invoke(
+            "image.filter.tilt-shift",
+            {"blur_radius": 0, "saturation": 1.0, "contrast": 1.0},
+            path,
+        )
+        out = _open_copy(reply["result"]["outputs"]["image"]["path"])
+        self.assertIsNone(ImageChops.difference(src, out).getbbox())
+
+    def test_tilt_shift_saturation_and_contrast_boost(self):
+        src = Image.new("RGB", (40, 40), (160, 110, 110))
+        path = self.png("muted.png", src)
+        neutral = _open_copy(self.invoke(
+            "image.filter.tilt-shift", {"blur_radius": 0, "saturation": 1.0, "contrast": 1.0}, path
+        )["result"]["outputs"]["image"]["path"])
+        vivid = _open_copy(self.invoke(
+            "image.filter.tilt-shift", {"blur_radius": 0, "saturation": 1.8, "contrast": 1.2}, path
+        )["result"]["outputs"]["image"]["path"])
+        nr, ng, _ = neutral.getpixel((20, 20))
+        vr, vg, _ = vivid.getpixel((20, 20))
+        self.assertGreater(vr - vg, nr - ng)
+
+    def test_tilt_shift_transparent_pixels_do_not_bleed_hidden_colour(self):
+        # Transparent area hides bright green; visible band is pure red.
+        # Premultiplied blur must not introduce green into the red band's blurred edge.
+        im = Image.new("RGBA", (80, 80), (0, 255, 0, 0))
+        im.paste((255, 0, 0, 255), (0, 0, 80, 24))
+        path = self.png("alpha_bleed.png", im)
+        out = _open_copy(self.invoke(
+            "image.filter.tilt-shift",
+            {"shape": "linear", "focus_y": 0.9, "band_width": 0.1, "falloff": 0.1,
+             "blur_radius": 6, "saturation": 1.0, "contrast": 1.0},
+            path,
+        )["result"]["outputs"]["image"]["path"])
+        self.assertEqual(out.mode, "RGBA")
+        # Check every pixel with meaningful alpha has zero green bleed
+        for y in range(out.height):
+            for x in range(out.width):
+                r, g, b, a = out.getpixel((x, y))
+                if a > 10:
+                    self.assertLessEqual(g, 2, f"green bleed at {(x, y)}: {(r, g, b, a)}")
+
+    def test_tilt_shift_handles_grayscale_tiny_palette_icc_and_determinism(self):
+        # Grayscale stays L
+        gray = self.png("gray.png", Image.new("L", (40, 40), 128))
+        out_gray = _open_copy(self.invoke("image.filter.tilt-shift", {}, gray)["result"]["outputs"]["image"]["path"])
+        self.assertEqual(out_gray.mode, "L")
+
+        # 1x1 tiny image does not crash
+        tiny = self.png("tiny.png", Image.new("RGB", (1, 1), (10, 20, 30)))
+        self.assertIn("result", self.invoke("image.filter.tilt-shift", {}, tiny))
+
+        # Palette image works cleanly
+        pal = self.png("pal.png", self._checkerboard((32, 32)).convert("P"))
+        self.assertIn("result", self.invoke("image.filter.tilt-shift", {}, pal))
+
+        # RGB ICC profile is preserved
+        srgb = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        prof_path = os.path.join(self.dir, "srgb.png")
+        self._checkerboard((40, 40)).save(prof_path, icc_profile=srgb)
+        out_prof = _open_copy(self.invoke("image.filter.tilt-shift", {}, prof_path)["result"]["outputs"]["image"]["path"])
+        self.assertIn("icc_profile", out_prof.info)
+
+        # Deterministic: two runs produce identical bytes
+        p1 = self.invoke("image.filter.tilt-shift", {"shape": "radial", "angle": 30}, prof_path)["result"]["outputs"]["image"]["path"]
+        with open(p1, "rb") as f:
+            b1 = f.read()
+        p2 = self.invoke("image.filter.tilt-shift", {"shape": "radial", "angle": 30}, prof_path)["result"]["outputs"]["image"]["path"]
+        with open(p2, "rb") as f:
+            b2 = f.read()
+        self.assertEqual(b1, b2)
+
+    def test_tilt_shift_refuses_animations_and_invalid_settings(self):
+        anim = os.path.join(self.dir, "anim.gif")
+        Image.new("RGB", (20, 20), "red").save(anim, save_all=True, append_images=[Image.new("RGB", (20, 20), "blue")])
+        self.assertIn("single-frame", self.invoke("image.filter.tilt-shift", {}, anim)["error"]["message"])
+        for bad, fragment in (
+            ({"shape": "spiral"}, "linear"),
+            ({"focus_x": 1.5}, "focus_x"),
+            ({"angle": 200}, "angle"),
+            ({"band_width": -0.1}, "band_width"),
+            ({"falloff": 0}, "falloff"),
+            ({"blur_radius": -2}, "blur_radius"),
+            ({"saturation": 3.0}, "saturation"),
+            ({"contrast": -1.0}, "contrast"),
+        ):
+            with self.subTest(bad=bad):
+                reply = self.invoke("image.filter.tilt-shift", bad)
+                self.assertIn("error", reply)
+                self.assertIn(fragment, reply["error"]["message"])
 
 if __name__ == "__main__":
     unittest.main()

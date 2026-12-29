@@ -282,5 +282,99 @@ class CalendarTests(unittest.TestCase):
         self.assertIn("a.jpg is not a JPEG", self.calendar()[0])
 
 
+class FlipbookTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.frames = os.path.join(self.tmp, "frames.zip")
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def png(self, shade, wide=4, high=3):
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        rows = b"".join(b"\0" + bytes([shade]) * wide for _ in range(high))
+        return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", wide, high, 8, 0, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+    def make(self, count, **settings):
+        with zipfile.ZipFile(self.frames, "w") as archive:
+            for n in range(count):
+                archive.writestr(f"frame{n + 1}.png", self.png(n % 256))
+        return self.run_it(settings)
+
+    def run_it(self, settings):
+        line = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {"capability": "document.generate.flipbook@1",
+                           "settings": settings, "inputs": {"frames": {"path": self.frames}}, "output_dir": tempfile.mkdtemp(dir=self.tmp)}}) + "\n"
+        done = subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER], input=line, capture_output=True, text=True, encoding="utf-8")
+        reply = json.loads(done.stdout)
+        return reply["error"]["message"] if "error" in reply else reply["result"]["outputs"]["document"]
+
+    def test_leaves_fill_the_sheets(self):
+        made = self.make(25)
+        # 75 mm of picture in 4:3 is 56.25 mm high: 2 by 4 on upright A4, 2 by 3 on lying A4.
+        self.assertEqual({key: made["props"][key] for key in ("pages", "leaves", "leaves_on_a_sheet", "leaf_mm")},
+                         {"pages": 4, "leaves": 25, "leaves_on_a_sheet": 8, "leaf_mm": [95, 56.2]})
+        with open(made["path"], "rb") as f:
+            body = f.read()
+        self.assertTrue(body.startswith(b"%PDF"))
+        with open(self.make(25)["path"], "rb") as f:
+            self.assertEqual(f.read(), body)
+        self.assertEqual(self.make(25, title="A \"quoted\" #name [x]")["props"]["leaves"], 26)
+        self.assertEqual(self.make(30, most_leaves=10)["props"]["leaves"], 10)
+
+    def test_piles_are_in_order_after_cutting_all_sheets_together(self):
+        import flipbook
+        for leaves in (1, 7, 8, 9, 25, 48):
+            sheets = flipbook._placed(leaves, 2, 4, "stack")
+            piled = [sheet[place] for place in range(8) for sheet in sheets]
+            self.assertEqual([leaf for leaf in piled if leaf is not None], list(range(leaves)))
+            in_rows = [leaf for sheet in flipbook._placed(leaves, 2, 4, "rows") for leaf in sheet]
+            self.assertEqual([leaf for leaf in in_rows if leaf is not None], list(range(leaves)))
+            self.assertEqual(len(sheets), -(-leaves // 8))
+
+    def test_pictures_at_even_distances_keep_both_ends(self):
+        import flipbook
+        self.assertEqual(flipbook._chosen(list(range(11)), 3), [0, 5, 10])
+        self.assertEqual(flipbook._chosen([1, 2], 5), [1, 2])
+
+    def test_shape_of_photos(self):
+        import flipbook
+        size = b"\xff\xc0\x00\x0b\x08" + struct.pack(">HH", 30, 40) + b"\x01\x01\x11\x00"
+        exif = b"Exif\0\0MM\0*" + struct.pack(">IHHHIHHI", 8, 1, 0x0112, 3, 1, 6, 0, 0)
+        for data, shape in ((b"\xff\xd8" + size, (40, 30)), (b"\xff\xd8\xff\xe1" + struct.pack(">H", len(exif) + 2) + exif + size, (30, 40))):
+            path = os.path.join(self.tmp, "photo.jpg")
+            with open(path, "wb") as f:
+                f.write(data)
+            self.assertEqual(flipbook._shape(path), shape)
+        with open(path, "wb") as f:
+            f.write(b"\xff\xd8\xff")
+        with self.assertRaisesRegex(ValueError, "damaged"):
+            flipbook._shape(path)
+
+    def test_what_cannot_be_printed_is_explained(self):
+        self.assertIn("at least two pictures", self.make(1))
+        self.assertIn("does not fit on this paper", self.tall())
+        self.assertIn("less than 20 mm", self.make(3, leaf_width=40, binding=30))
+
+    def test_a_long_title_is_made_smaller_to_fit(self):
+        import flipbook
+        import typst
+        source = os.path.join(self.tmp, "title.typ")
+        heights = []
+        for words in ("The jump", "A long title about a summer holiday in the mountains with everybody we know", "Donaudampfschifffahrtsgesellschaft"):
+            with open(source, "w", encoding="utf-8") as f:
+                f.write(f'{flipbook.FITTED}\n#context [#metadata(measure(block(width: 30mm, fitted("{words}", 30mm, 16mm, 13pt)))) <size>]')
+            found = json.loads(typst.query(source, "<size>", field="value", one=True))
+            heights.append(float(found["height"].removesuffix("pt")) * 25.4 / 72)
+        self.assertLess(heights[0], 5)
+        self.assertTrue(5 < heights[1] <= 16, heights)
+        self.assertLess(heights[2], heights[0])
+        self.assertEqual(self.make(5, title="word " * 60)["props"]["leaves"], 6)
+
+    def tall(self):
+        with zipfile.ZipFile(self.frames, "w") as archive:
+            for n in range(3):
+                archive.writestr(f"{n}.png", self.png(n, 2, 12))
+        return self.run_it({})
+
+
 if __name__ == "__main__":
     unittest.main()

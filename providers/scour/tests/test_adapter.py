@@ -674,6 +674,44 @@ class TestScourAdapter(unittest.TestCase):
         with open(out, encoding="utf-8") as f:
             return f.read()
 
+    def test_optimize_keeps_the_colours_of_a_shape_that_is_used_elsewhere(self):
+        # Black is the colour a shape has anyway, but here it holds off the red that the use hands down.
+        for body, kept in (
+                ('<defs><g id="icon"><rect width="5" height="5" fill="#000"/><circle r="2"/></g></defs><use href="#icon" fill="red"/>',
+                 ('fill="#000"',)),
+                ('<defs><symbol id="icon"><rect width="5" height="5" fill="black" stroke="none"/></symbol></defs>'
+                 '<use href="#icon" fill="red" stroke="blue" stroke-width="2"/>', ('fill="#000"', 'stroke="none"')),
+                ('<defs><path id="icon" d="M0 0h5v5z" style="fill:#000;opacity:1"/></defs><g fill="red" opacity=".5"><use href="#icon"/></g>',
+                 ("#000",)),
+                ('<path id="icon" d="M0 0h5v5z" fill-opacity="1" stroke-linecap="butt"/><use href="#icon" x="3" fill-opacity=".3" stroke-linecap="round"/>',
+                 ('fill-opacity="1"', 'stroke-linecap="butt"'))):
+            with self.subTest(body=body):
+                out = self.optimize(body)
+                for text in kept:
+                    self.assertIn(text, out.split("<use")[0])
+
+    def test_optimize_keeps_the_look_that_a_style_sheet_decides(self):
+        # A style attribute wins over the sheet. Turned into fill="red", it would lose to it.
+        out = self.optimize('<style>rect{fill:blue}</style><rect width="5" height="5" style="fill:red"/>')
+        self.assertIn('style="fill:red"', out)
+        out = self.optimize('<style>#r{opacity:.2}</style><rect id="r" width="5" height="5" style="opacity:1;fill:#f00"/>')
+        self.assertIn("opacity:1", out)
+        # Rules that name a group need the group to be there.
+        out = self.optimize('<style>g{fill:red}</style><g><rect width="5" height="5"/></g>')
+        self.assertIn("<g><rect", out)
+        out = self.optimize('<style>g > circle{fill:orange}</style><g><circle r="3"/></g>')
+        self.assertIn("<g><circle", out)
+        # Black and no outline hold off what the class would give.
+        out = self.optimize('<style>.a{fill:red;stroke:blue}</style><g class="a"><rect width="5" height="5" fill="#000" stroke="none"/></g>')
+        self.assertIn('fill="#000"', out)
+        self.assertIn('stroke="none"', out)
+
+    def test_optimize_still_drops_what_says_nothing_in_a_plain_drawing(self):
+        out = self.optimize('<g><rect width="5" height="5" fill="#000" stroke="none" style="opacity:1"/></g><style> </style>')
+        self.assertEqual(out.count("<rect"), 1)
+        for text in ("fill=", "stroke=", "opacity", "<g>", "style="):
+            self.assertNotIn(text, out)
+
     def test_optimize_keeps_what_a_plain_href_points_to(self):
         stops = '<stop stop-color="red"/><stop offset="1"/>'
         xlink = 'xmlns:xlink="http://www.w3.org/1999/xlink"'

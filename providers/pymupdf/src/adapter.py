@@ -2082,7 +2082,14 @@ def pdf_preflight(inp, s, out_dir):
                        "props": {"pages": len(pages), "pages_with_issues": len(flagged)}}}
 
 
+def image_to_cross_stitch(inp, s, out_dir):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # tools run isolated: name our own folder
+    import cross_stitch
+    return cross_stitch.write(inp, s, out_dir)
+
+
 HANDLERS = {
+    "image.convert.cross-stitch": image_to_cross_stitch,
     "image.convert.pdf": images_to_pdf,
     "image.layers.to-psd": layers_to_psd,
     "document.pdf.redact": pdf_redact,
@@ -2156,6 +2163,8 @@ def main():
                 fix = "use a PDF with files attached, each under its own plain file name"
             elif (req.get("params") or {}).get("capability", "").split("@")[0] == "image.convert.pdf":
                 fix = "open the named picture in an image viewer, save it again as JPEG or PNG and retry"
+            elif capability == "image.convert.cross-stitch":
+                fix = "use an ordinary picture such as a PNG or JPEG, and change the setting that the message names"
             resp = _error(rid, "provider.failed", f"{type(exc).__name__}: {exc}", fix)
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()

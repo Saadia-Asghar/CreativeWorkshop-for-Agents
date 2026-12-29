@@ -212,13 +212,46 @@ def merge_exposures(path, settings, out_dir, following):
                             "use the darker and brighter photos of one bracketed shot, straight from the camera") from exc
 
 
-HANDLERS = {"image.composite.merge-exposures": ("image", merge_exposures),
+def join_continuation(path, settings, out_dir, following):
+    if os.path.dirname(__file__) not in sys.path:
+        sys.path.insert(0, os.path.dirname(__file__))
+    import continuation
+    from continuation_media import Refused
+
+    try:
+        outputs = continuation.join(path, following, settings, out_dir)
+        return {"video": {"path": outputs["video"], "format": "mp4"},
+                "report": {"path": outputs["report"], "format": "json"}}
+    except Refused as exc:
+        raise ProviderError("input.unsuitable", str(exc), exc.fix) from exc
+
+
+def brighten_faces(path, settings, out_dir):
+    if os.path.dirname(__file__) not in sys.path:
+        sys.path.insert(0, os.path.dirname(__file__))
+    import photos
+    import portrait
+    try:
+        return {"image": portrait.brighten(path, settings, out_dir, _detector)}
+    except photos.Unreadable as exc:
+        raise ProviderError("input.unreadable", str(exc), "check the path and the file") from exc
+    except portrait.Unsuitable as exc:
+        raise ProviderError("input.unsuitable", str(exc),
+                            "save the photo as an 8-bit or 16-bit PNG, JPEG or TIFF first") from exc
+    except ValueError as exc:
+        raise ProviderError("input.invalid", str(exc),
+                            "check the settings with: bin/cw describe image.adjust.brighten-faces") from exc
+
+
+HANDLERS = {"image.adjust.brighten-faces": ("image", brighten_faces),
+            "image.composite.merge-exposures": ("image", merge_exposures),
             "image.composite.panorama": ("image", stitch_panorama),
             "video.analyze.global-motion": ("video", global_motion_report),
             "video.analyze.track-faces": ("video", track_faces),
             "video.composite.replace-surface": ("video", replace_surface),
             "video.generate.blocking": ("plan", preview),
-            "video.restore.remove-object": ("video", remove_object)}
+            "video.restore.remove-object": ("video", remove_object),
+            "video.timeline.join-continuation": ("video", join_continuation)}
 
 
 def describe(_params):

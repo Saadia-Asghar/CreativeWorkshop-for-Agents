@@ -4,8 +4,10 @@ The single org-wide scoring and labeling guide for all `imagine-art` repositorie
 
 ## Reviewing [focused contributions](../CONTRIBUTING.md#pull-request-guidelines)
 
-Review and test each PR. Volume alone never triggers batching or a `no-points`
-label. Ask contributors to keep related changes together. For spam or duplicates,
+Review and test each PR. Hold anything above three open PRs per person, and ask which
+ones matter most. Changes from one person may be merged together once each is tested.
+Volume alone never triggers a `no-points` label. Ask contributors to keep related changes
+together. For spam or duplicates,
 close the PR or apply `no-points` if already merged. For an artificially split
 change, credit the combined impact once and mark only the redundant parts
 `no-points`.

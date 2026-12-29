@@ -10,6 +10,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,8 @@ import subtitle_sync  # noqa: E402
 
 ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "adapter.py")
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+# The macOS build writes DASH but cannot read it
+DASH_READER = re.search(r"^ D\S* +dash ", subprocess.run([FFMPEG, "-hide_banner", "-demuxers"], capture_output=True, text=True).stdout, re.M)
 
 
 def face(path, start=0.0, end=4.0, size=60):
@@ -323,6 +326,19 @@ class FFmpegAdapterTests(unittest.TestCase):
                                                      "-ac", "1", "-f", "s16le", "-"])
                     return max(map(abs, array.array("h", heard)))
                 self.assertLess(loudest(sound - 0.05, sound), loudest(sound - 0.8, sound - 0.6) / 5)
+
+    def test_audio_fade_out_longer_than_the_sound_still_ends_in_silence(self):
+        for seconds, fade_out in ((0.4, 1.5), (0.4, 60), (0.1, 0.25), (1.0, 0.25)):
+            with self.subTest(seconds=seconds, fade_out=fade_out):
+                sound = os.path.join(self.tmp, "brief.wav")
+                subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", f"sine=440:r=48000:d={seconds}", sound], check=True)
+                res = self.invoke("audio.edit.fade@1", "audio", sound, {"fade_in": 0, "fade_out": fade_out})
+                heard = array.array("h", subprocess.check_output(
+                    [FFMPEG, "-v", "error", "-i", res["result"]["outputs"]["audio"]["path"], "-f", "s16le", "-"]))
+                self.assertEqual(len(heard), round(seconds * 48000))
+                start, end = max(map(abs, heard[:480])), max(map(abs, heard[-48:]))
+                self.assertGreater(start, 3500)             # it begins at full volume
+                self.assertLess(end, start / 20)            # and the last thousandth of a second is nearly silent
 
     def test_every_split_clip_has_the_length_asked_for(self):
         for rate in ("24", "30", "30000/1001"):
@@ -1041,6 +1057,31 @@ class FFmpegAdapterTests(unittest.TestCase):
                     self.assertAlmostEqual(flash, expected, delta=0.1)
                     self.assertAlmostEqual(beep, expected, delta=0.1)
 
+    def test_sound_that_starts_later_keeps_its_place_when_extracted(self):
+        for name in ("late.mp4", "late.ts", "late.mkv"):
+            clip = self.flash_and_beep(name)
+            for fmt in ("wav", "mp3"):
+                with self.subTest(name=name, format=fmt):
+                    audio = self.invoke("video.audio.extract@1", "video", clip, {"format": fmt})["result"]["outputs"]["audio"]["path"]
+                    heard = subprocess.check_output([FFMPEG, "-v", "error", "-i", audio, "-ar", "8000", "-ac", "1", "-f", "u8", "-"])
+                    # The beep is at 2 seconds in the video, so captions made from this sound fit the picture.
+                    self.assertAlmostEqual(next(n for n, level in enumerate(heard) if level > 150) / 8000, 2, delta=0.1)
+                    self.assertAlmostEqual(len(heard) / 8000, 4, delta=0.15)
+        only_sound = os.path.join(self.tmp, "beep.m4a")
+        audio = self.invoke("video.audio.extract@1", "video", only_sound)["result"]["outputs"]["audio"]["path"]
+        heard = subprocess.check_output([FFMPEG, "-v", "error", "-i", audio, "-ar", "8000", "-ac", "1", "-f", "u8", "-"])
+        self.assertAlmostEqual(next(n for n, level in enumerate(heard) if level > 150) / 8000, 0.5, delta=0.1)
+
+    def test_sound_that_starts_later_stays_with_the_picture_played_backwards(self):
+        for name in ("late.mp4", "late.ts"):
+            clip = self.flash_and_beep(name)
+            for mode, expected in (("reverse", 0), ("boomerang", 2)):
+                with self.subTest(name=name, mode=mode):
+                    video = self.invoke("video.timeline.reverse@1", "video", clip, {"mode": mode})["result"]["outputs"]["video"]["path"]
+                    flash, beep = self.flash_and_beep_times(video)
+                    self.assertAlmostEqual(flash, expected, delta=0.1)
+                    self.assertAlmostEqual(beep, expected, delta=0.1)
+
     def test_stack_ends_with_the_picture_when_sound_is_longer_or_shorter(self):
         short = os.path.join(self.tmp, "stack-short.mp4")
         subprocess.run([
@@ -1622,6 +1663,197 @@ class FFmpegAdapterTests(unittest.TestCase):
         self.assertEqual(len(pixels), 8 * 8)
         self.assertGreater(max(pixels), 190)
 
+    def test_a_right_to_left_title_reads_from_the_right(self):
+        """Urdu, Arabic and Hebrew start on the right: inside a word, and before an English word."""
+        clip = self.make("rtl-title.mp4", "color=gray:s=480x160:d=0.2")
+        try:
+            adapter._require_font_chars("\u0628\u062a\u062c HELLO", adapter._system_font())
+        except (TypeError, ValueError):
+            self.skipTest("the font of this computer has no Arabic letters")
+
+        def ink(text):
+            """Where the letters are drawn, as (x, y) points, and the width of the picture."""
+            res = self.invoke("video.composite.text-overlay@1", "video", clip,
+                              {"text": text, "font_size": 48, "position": "center", "box_color": ""})
+            out = res["result"]["outputs"]["video"]
+            w = out["props"]["width"]
+            pixels = subprocess.check_output([FFMPEG, "-v", "error", "-i", out["path"], "-frames:v", "1",
+                                              "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+            return [(i % w, i // w) for i, value in enumerate(pixels) if value > 190]
+
+        def middle(points):
+            return sum(x for x, _ in points) / len(points)
+
+        # the dot under ب is the lowest ink and the two dots over ت the highest: read from the right, ب comes first
+        points = ink("\u0628\u062a")
+        low, high = max(y for _, y in points), min(y for _, y in points)
+        below = [p for p in points if p[1] >= low - 3]
+        above = [p for p in points if p[1] <= high + 3]
+        self.assertGreater(middle(below), middle(above))
+        # an Urdu word before an English one: the English word is drawn to its left. The bowl of ج
+        # reaches far below the line that the capitals stand on
+        points = ink("\u062c HELLO")
+        low = max(y for _, y in points)
+        below = [p for p in points if p[1] >= low - 3]
+        left, right = min(x for x, _ in points), max(x for x, _ in points)
+        self.assertGreater(middle(below), (left + right) / 2)
+
+    def test_a_right_to_left_title_keeps_its_colour_and_box(self):
+        clip = self.make("rtl-colour.mp4", "color=gray:s=480x160:d=0.2")
+        try:
+            adapter._require_font_chars("\u062c HELLO", adapter._system_font())
+        except (TypeError, ValueError):
+            self.skipTest("the font of this computer has no Arabic letters")
+        res = self.invoke("video.composite.text-overlay@1", "video", clip,
+                          {"text": "\u062c HELLO", "font_size": 48, "position": "center",
+                           "color": "#ff0000", "box_color": "#0000ff"})
+        out = res["result"]["outputs"]["video"]
+        rgb = subprocess.check_output([FFMPEG, "-v", "error", "-i", out["path"], "-frames:v", "1",
+                                       "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        pixels = [tuple(rgb[i:i + 3]) for i in range(0, len(rgb), 3)]
+        red = sum(1 for r, g, b in pixels if r > 180 and g < 80 and b < 80)
+        blue = sum(1 for r, g, b in pixels if b > 180 and r < 80 and g < 80)
+        self.assertGreater(red, 200)
+        self.assertGreater(blue, 2000)
+        self.assertGreater(blue, red)
+
+    def title_ink(self, size, **settings):
+        """The bright points of a title drawn on a grey clip, as (x, y), and the width and height of the picture."""
+        clip = self.make(f"grey-{size}.mp4", f"color=gray:s={size}:d=0.2")
+        res = self.invoke("video.composite.text-overlay@1", "video", clip, settings)
+        out = res["result"]["outputs"]["video"]
+        w, h = out["props"]["width"], out["props"]["height"]
+        pixels = subprocess.check_output([FFMPEG, "-v", "error", "-i", out["path"], "-frames:v", "1",
+                                          "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        return [(i % w, i // w) for i, value in enumerate(pixels) if value > 190], (w, h)
+
+    def needs_letters(self, text):
+        try:
+            adapter._require_font_chars(text, adapter._system_font())
+        except (TypeError, ValueError):
+            self.skipTest("the font of this computer cannot draw " + text)
+
+    def test_a_hebrew_title_reads_from_the_right(self):
+        # the tail of ק reaches below the line that the capitals stand on
+        self.needs_letters("\u05e7 HELLO")
+        points, _ = self.title_ink("480x160", text="\u05e7 HELLO", font_size=48, position="center", box_color="")
+        low = max(y for _, y in points)
+        below = [x for x, y in points if y >= low - 3]
+        self.assertGreater(sum(below) / len(below), (min(x for x, _ in points) + max(x for x, _ in points)) / 2)
+
+    def test_a_wrapped_right_to_left_line_that_starts_in_english_still_reads_from_the_right(self):
+        self.needs_letters("\u062c HELLO")
+        first, second = "\u062c" * 5, "HELLO \u062c"
+        font, size, margin = adapter._system_font(), 28, 16
+        for width in range(120, 640, 2):      # the narrowest picture that breaks the title between these two
+            if adapter._fit_title(f"{first} {second}", size, font, (width, 160), margin, True) == (f"{first}\n{second}", size):
+                break
+        else:
+            self.skipTest("the font of this computer does not break this title in two")
+        points, _ = self.title_ink(f"{width}x160", text=f"{first} {second}", font_size=size, position="center", box_color="")
+        rows = sorted({y for _, y in points})
+        gap = max(range(1, len(rows)), key=lambda i: rows[i] - rows[i - 1])
+        lower = [p for p in points if p[1] >= rows[gap]]
+        low = max(y for _, y in lower)
+        bowl = [x for x, y in lower if y >= low - 3]
+        # read from the right, HELLO comes first on that line and ج after it, on the left
+        self.assertLess(sum(bowl) / len(bowl), (min(x for x, _ in lower) + max(x for x, _ in lower)) / 2)
+
+    def test_a_right_to_left_title_gives_way_to_the_edges_like_any_title(self):
+        self.needs_letters("\u062c HELLO")
+        # a margin wider than the picture gives way before the title does
+        for position in ("top-left", "bottom-right"):
+            with self.subTest(position=position):
+                points, (w, h) = self.title_ink("180x320", text="\u062c HELLO", font_size=28, margin=200,
+                                                position=position, box_color="")
+                self.assertTrue(points)
+                self.assertTrue(min(x for x, _ in points) > 0 and max(x for x, _ in points) < w - 1)
+        # three lines that drawtext would fit stay whole in libass, which spaces lines further apart
+        points, (w, h) = self.title_ink("480x160", text="\u062c\n\nHELLO", font_size=48, position="top", margin=16,
+                                        box_color="")
+        self.assertTrue(any(y > h * 0.6 for _, y in points))
+        self.assertLess(max(y for _, y in points), h - 1)
+
+    def test_a_right_to_left_title_has_one_box_of_one_opacity(self):
+        self.needs_letters("\u062c HELLO")
+        clip = self.make("rtl-box.mp4", "color=gray:s=480x200:d=0.2")
+        res = self.invoke("video.composite.text-overlay@1", "video", clip,
+                          {"text": "\u062c HELLO\nTwo", "font_size": 40, "position": "center", "box_color": "black@0.5"})
+        out = res["result"]["outputs"]["video"]
+        pixels = subprocess.check_output([FFMPEG, "-v", "error", "-i", out["path"], "-frames:v", "1",
+                                          "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        box = [(i % 480, i // 480) for i, value in enumerate(pixels) if 40 <= value <= 90]
+        doubled = [i for i, value in enumerate(pixels) if value < 40]
+        self.assertGreater(len(box), 2000)
+        self.assertEqual(doubled, [])           # two boxes over each other would be darker
+        rows = {}
+        for x, y in box:
+            rows.setdefault(y, []).append(x)
+        edges = {(min(xs), max(xs)) for y, xs in rows.items() if len(xs) > 20}
+        lefts, rights = {a for a, _ in edges}, {b for _, b in edges}
+        self.assertLessEqual(max(lefts) - min(lefts), 2)      # one rectangle, not one per line
+        self.assertLessEqual(max(rights) - min(rights), 2)
+
+    def test_a_right_to_left_title_is_drawn_at_the_size_asked(self):
+        # an invisible right-to-left mark sends HELLO through libass: it must come out as wide as drawtext draws it
+        plain, _ = self.title_ink("480x160", text="HELLO", font_size=48, position="center", box_color="")
+        marked, _ = self.title_ink("480x160", text="HELLO\u200f", font_size=48, position="center", box_color="")
+        self.assertAlmostEqual(max(x for x, _ in marked) - min(x for x, _ in marked),
+                               max(x for x, _ in plain) - min(x for x, _ in plain), delta=3)
+
+    def test_a_right_to_left_title_keeps_its_margin_at_a_corner(self):
+        self.needs_letters("\u062c HELLO")
+        for position in ("top-left", "bottom-right"):
+            with self.subTest(position=position):
+                points, (w, h) = self.title_ink("480x160", text="\u062c HELLO", font_size=32, position=position,
+                                                margin=24, box_color="")
+                if position == "top-left":
+                    self.assertAlmostEqual(min(x for x, _ in points), 24, delta=4)
+                else:
+                    self.assertAlmostEqual(max(x for x, _ in points), w - 25, delta=4)
+
+    def test_a_right_to_left_title_is_drawn_as_written(self):
+        # braces and backslashes are letters here, not libass commands
+        script = adapter._ass_title("\u062c {\\b1} a\\Nb", "\u062c {\\b1} a\\Nb", 28, adapter._system_font(),
+                                    "white", "", "center", 16, (480, 160), True)
+        line = next(row for row in script.splitlines() if row.startswith("Dialogue: 1"))
+        self.assertIn("\\{\\\u2060b1\\}", line)
+        self.assertIn("a\\\u2060Nb", line)
+
+    def test_a_right_to_left_title_gets_smaller_until_its_lines_fit(self):
+        # drawtext would fit these three lines; libass spaces them further apart
+        script = adapter._ass_title("\u062c\n\nHELLO", "\u062c\n\nHELLO", 48, adapter._system_font(),
+                                    "white", "", "top", 16, (480, 160), True)
+        points = float(re.search(r"^Style: Title,[^,]*,([\d.]+),", script, re.MULTILINE).group(1))
+        self.assertLessEqual(3 * points, 160)
+
+    def test_a_title_colour_is_a_colour_and_nothing_else(self):
+        self.assertEqual(adapter._rgba("white"), (255, 255, 255, 255))
+        self.assertEqual(adapter._rgba("#ff880080"), (255, 136, 0, 128))
+        self.assertEqual(adapter._rgba("DarkSlateGray@0x40"), (47, 79, 79, 64))
+        self.assertEqual(adapter._rgba("ff0000"), (255, 0, 0, 255))      # FFmpeg reads bare hex too
+        self.assertEqual(adapter._ass_rgba(adapter._rgba("black@0.5")), "&H80000000")
+        for bad in ("red:s=1x1", "red'", "white@", "white 50%", "not a colour", ""):
+            with self.subTest(colour=bad), self.assertRaises(ValueError):
+                adapter._rgba(bad)
+        self.needs_letters("\u062c HELLO")
+        res = self.invoke("video.composite.text-overlay@1", "video", self.video,
+                          {"text": "\u062c HELLO", "color": "not a colour"})
+        self.assertIn("error", res)
+
+    def test_a_wrapped_line_keeps_the_direction_of_its_paragraph(self):
+        # libass decides the direction again on each line: a line of an Urdu title that
+        # begins with an English word would read from the left without the mark
+        rtl, ltr = "\u200f", "\u200e"
+        urdu = "\u06cc\u06c1 \u0648\u06cc\u0688\u06cc\u0648 CreativeWorkshop \u0633\u06d2"
+        wrapped = urdu.replace(" CreativeWorkshop", "\nCreativeWorkshop")
+        self.assertEqual(adapter._with_directions(wrapped, urdu), rtl + wrapped.replace("\n", "\n" + rtl))
+        # an English paragraph keeps reading from the left, and each paragraph decides for itself
+        mixed = "Made with \u0633\u06d2 love\n\u0633\u06d2 HELLO"
+        wrapped = mixed.replace("with ", "with\n")
+        self.assertEqual(adapter._with_directions(wrapped, mixed),
+                         f"{ltr}Made with\n{ltr}\u0633\u06d2 love\n{rtl}\u0633\u06d2 HELLO")
+
     def test_add_subtitle_track(self):
         srt = os.path.join(self.tmp, "track.srt")
         with open(srt, "w", encoding="utf-8") as f:
@@ -1896,7 +2128,7 @@ class FFmpegAdapterTests(unittest.TestCase):
 
     def assertSquare(self, box):
         self.assertGreater(box[1], 20)
-        self.assertAlmostEqual(box[0] / box[1], 1, delta=0.05)
+        self.assertLessEqual(abs(box[0] - box[1]), max(2, 0.05 * box[1]))      # each side may round to the next pixel
 
     def test_joined_clips_keep_the_shape_of_non_square_pixels(self):
         wide = self.wide_clip()
@@ -2320,6 +2552,19 @@ class FFmpegAdapterTests(unittest.TestCase):
                     self.assertAlmostEqual(picture_numbers(still["result"]["outputs"]["image"]["path"])[0], at * 10, delta=3)
                     self.assertIn("result", self.invoke("video.analyze.color-scopes@1", "video", path, {"time": at}))
 
+    def test_trimming_a_recording_far_from_its_start_never_waits_forever(self):
+        """With -t after the file, FFmpeg froze in about one of ten tries, and left out the last picture."""
+        sound = ("-f", "lavfi", "-i", "sine=duration=40:sample_rate=16000")
+        for name, options in (("far.ts", sound), ("far-silent.ts", ())):
+            clip = self.make(name, "color=gray:size=64x48:rate=10:duration=40", *options)
+            with self.subTest(name), patch.object(adapter, "_run", wraps=adapter._run) as run:
+                made = adapter.video_timeline_trim(clip, {"start": 36.5, "end": 38.5}, tempfile.mkdtemp(dir=self.tmp))
+                self.assertNotIn("-t", run.call_args.args[0])
+                pictures = subprocess.check_output([FFMPEG, "-v", "error", "-i", made["video"]["path"], "-an",
+                                                    "-vf", "scale=1:1,format=gray", "-f", "rawvideo", "-"])
+                self.assertEqual(len(pictures), 20)
+                self.assertAlmostEqual(made["video"]["props"]["duration"], 2, delta=0.1)
+
     def test_trim_rejects_reversed_times_but_zero_keeps_remainder(self):
         for cap, port, path in (("audio.edit.trim@1", "audio", self.audio), ("video.timeline.trim@1", "video", self.video)):
             bad = self.invoke(cap, port, path, {"start": 1, "end": 0.5})
@@ -2342,6 +2587,26 @@ class FFmpegAdapterTests(unittest.TestCase):
                 self.assertLessEqual(max(peaks), 1)
                 self.assertAlmostEqual(peaks[0], peaks[1], delta=0.01)
                 self.assertAlmostEqual(peaks[0], peaks[2], delta=0.01)
+
+    def test_mono_made_stereo_is_as_loud_on_both_sides_as_it_was(self):
+        for codec in ("pcm_s16le", "pcm_s24le", "pcm_f32le"):
+            with self.subTest(codec=codec):
+                path = os.path.join(self.tmp, f"one-{codec}.wav")
+                subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1,volume=12dB",
+                                "-ac", "1", "-c:a", codec, path], check=True)
+                before = array.array("f", subprocess.check_output([FFMPEG, "-v", "error", "-i", path, "-f", "f32le", "-"]))
+                res = self.invoke("audio.format.channels@1", "audio", path, {"channels": 2})
+                out = res["result"]["outputs"]["audio"]
+                after = array.array("f", subprocess.check_output([FFMPEG, "-v", "error", "-i", out["path"], "-f", "f32le", "-"]))
+                left, right = after[0::2], after[1::2]
+                self.assertEqual(left, right)
+                self.assertEqual(len(left), len(before))
+                self.assertAlmostEqual(max(left), max(before), delta=max(before) * 0.01)
+                # Back to one channel it is the recording that went in.
+                back = self.invoke("audio.format.channels@1", "audio", out["path"], {"channels": 1})
+                again = array.array("f", subprocess.check_output(
+                    [FFMPEG, "-v", "error", "-i", back["result"]["outputs"]["audio"]["path"], "-f", "f32le", "-"]))
+                self.assertAlmostEqual(max(again), max(before), delta=max(before) * 0.01)
 
     def test_normalize_keeps_the_input_sample_rate(self):
         res = self.invoke("audio.master.normalize@1", "audio", self.audio)
@@ -2805,6 +3070,28 @@ class FFmpegAdapterTests(unittest.TestCase):
         start = next(i for i, value in enumerate(sound) if abs(value) > 1600)
         self.assertAlmostEqual(start / 48000, 0.5, delta=0.001)
         self.assertLessEqual(max(map(abs, sound)), 16500)  # -6 dB
+
+    def test_a_thumbnail_can_be_taken_while_the_last_picture_is_on_screen(self):
+        def level(reply):
+            still = subprocess.check_output([FFMPEG, "-v", "error", "-i", reply["result"]["outputs"]["image"]["path"],
+                                             "-vf", "scale=1:1", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+            return round(still[0], -1)
+
+        # Four pictures, each brighter than the one before. Every one is shown for a second, or for a thirtieth.
+        for rate, name, times in ((1, "slides.mp4", (3, 3.5, 3.99)), (1, "slides.mkv", (3.5,)), (1, "slides.ts", (3.5,)),
+                                  (30, "quick.mp4", (0.11, 0.125)), (0.2, "slow.mp4", (15.5, 19.9))):
+            clip = os.path.join(self.tmp, name)
+            subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i",
+                            f"nullsrc=s=64x64:r={rate}:d={4 / rate},geq=lum='50*(N+1)':cb=128:cr=128",
+                            "-pix_fmt", "yuv420p", clip], check=True)
+            for at in times:
+                with self.subTest(name=name, at=at):
+                    self.assertAlmostEqual(level(self.invoke("video.frames.thumbnail@1", "video", clip, {"time": at})), 200, delta=10)
+            small = self.invoke("video.frames.thumbnail@1", "video", clip, {"time": times[-1], "width": 32})
+            self.assertEqual(small["result"]["outputs"]["image"]["props"]["width"], 32)
+            for late in (4 / rate, 4 / rate + 1):
+                with self.subTest(name=name, late=late):
+                    self.assertIn("no frame at", self.invoke("video.frames.thumbnail@1", "video", clip, {"time": late})["error"]["message"])
 
     def test_times_past_the_end_are_rejected(self):
         for cap, port, path, settings in (
@@ -3434,11 +3721,32 @@ class PackageStreamTests(unittest.TestCase):
             return json.load(stream)
 
     def decode(self, path, fmt, audio=False):
+        if fmt == "dash" and not DASH_READER:
+            return self.decode_pieces(path, audio)
         maps = ["-map", "0:v"]
         if audio:
             maps += ["-map", "0:a"]
         return subprocess.run([FFMPEG, "-v", "error", "-xerror", "-f", fmt, "-i", path,
                                *maps, "-f", "null", "-"], capture_output=True, check=True)
+
+    def decode_pieces(self, manifest, audio):
+        """Join the pieces that the manifest lists for each version, as a player does, and decode them."""
+        folder, kinds = os.path.dirname(manifest), set()
+        for group in ET.parse(manifest).findall(".//{*}AdaptationSet"):
+            for version in group.findall("{*}Representation"):
+                names = version.find("{*}SegmentTemplate")
+                count = sum(1 + int(run.get("r", 0)) for run in names.findall(".//{*}S"))
+                first = int(names.attrib["startNumber"])
+                pieces = [names.attrib["initialization"]] + [
+                    names.attrib["media"].replace("$Number%05d$", f"{number:05d}") for number in range(first, first + count)]
+                joined = b""
+                for piece in pieces:
+                    with open(os.path.join(folder, piece.replace("$RepresentationID$", version.attrib["id"])), "rb") as stream:
+                        joined += stream.read()
+                subprocess.run([FFMPEG, "-v", "error", "-xerror", "-f", "mp4", "-i", "-", "-f", "null", "-"],
+                               input=joined, capture_output=True, check=True)
+                kinds.add(group.attrib["contentType"])
+        self.assertEqual(kinds, {"video", "audio"} if audio else {"video"})
 
     def test_hls_zip_has_master_playlist_and_segments(self):
         archive = self.render(format="hls")
@@ -5168,6 +5476,111 @@ class GreenScreenTests(VideoFixture):
             self.key(plain)
         with self.assertRaisesRegex(adapter.Stop, "close to gray"):
             self.key(plain, {"color": "#808080"})
+
+
+class BeforeAfterTests(VideoFixture):
+    """The first version is red, the second blue, so each point shows which of them is seen."""
+
+    def still(self, name, color, size="160x90"):
+        return self.clip(name, "-f", "lavfi", "-i", f"color={color}:s={size}", "-frames:v", "1")
+
+    def film(self, name, color, seconds=2.0, size="160x90", tone=0):
+        sound = ["-f", "lavfi", "-i", f"sine={tone}:d={seconds}"] if tone else []
+        return self.clip(name, "-f", "lavfi", "-i", f"color={color}:s={size}:d={seconds}:r=20", *sound, "-pix_fmt", "yuv420p")
+
+    def compare(self, before, after, video=False, **settings):
+        settings = {"before_label": "", "after_label": "", **settings}
+        make = adapter.video_composite_before_after if video else adapter.image_effects_before_after
+        return make(before, settings, tempfile.mkdtemp(dir=self.dir), after)["video"]
+
+    def shares(self, video, down=False):
+        """How much of the picture still shows the first version, for every frame."""
+        wide, high = (1, 90) if down else (160, 1)
+        # Stay away from the round handle in the middle of the line.
+        crop = "crop=8:90:0:0" if down else "crop=160:8:0:0"
+        data = subprocess.run([FFMPEG, "-v", "error", "-i", video["path"], "-vf", f"{crop},scale={wide}:{high}:flags=area,format=rgb24",
+                               "-f", "rawvideo", "-"], capture_output=True, check=True).stdout
+        count = wide * high
+        return [sum(data[at + n * 3] > 150 and data[at + n * 3 + 2] < 100 for n in range(count)) / count for at in range(0, len(data), count * 3)]
+
+    def test_the_line_goes_there_and_back(self):
+        red, blue = self.still("a.png", "red"), self.still("b.png", "blue")
+        for down in (False, True):
+            video = self.compare(red, blue, sweep=1, hold=0.5, fps=20, direction="down" if down else "sideways")
+            self.assertEqual((video["props"]["width"], video["props"]["height"], video["props"]["has_audio"]), (160, 90, False))
+            seen = self.shares(video, down)
+            self.assertEqual(len(seen), 60)
+            for at, share in ((0, 1), (9, 1), (20, 0.5), (31, 0), (39, 0), (50, 0.5), (59, 1)):
+                self.assertAlmostEqual(seen[at], share, delta=0.06, msg=f"picture {at}")
+            self.assertEqual(seen[10:30], sorted(seen[10:30], reverse=True))
+
+    def test_once_and_middle(self):
+        red, blue = self.still("a.png", "red"), self.still("b.png", "blue")
+        once = self.shares(self.compare(red, blue, movement="once", sweep=1, hold=0.5, fps=20))
+        self.assertEqual(len(once), 40)
+        self.assertAlmostEqual(once[0], 1, delta=0.03)
+        self.assertAlmostEqual(once[-1], 0, delta=0.03)
+        still = self.shares(self.compare(red, blue, movement="middle", duration=1, fps=10))
+        self.assertEqual(len(still), 10)
+        self.assertTrue(all(abs(share - 0.5) < 0.05 for share in still))
+
+    def test_a_short_video_still_shows_both_versions(self):
+        for movement, last in (("back-and-forth", 1), ("once", 0)):
+            video = self.compare(self.film("a.mp4", "red", 1), self.film("b.mp4", "blue", 2), True, movement=movement)
+            self.assertAlmostEqual(video["props"]["duration"], 1, delta=0.1)
+            seen = self.shares(video)
+            self.assertGreater(seen[0], 0.95)
+            self.assertLess(min(seen), 0.03)
+            self.assertAlmostEqual(seen[-1], last, delta=0.1)
+
+    def test_the_sound_that_was_asked_for(self):
+        low, high = self.film("a.mp4", "red", 1, tone=300), self.film("b.mp4", "blue", 1, tone=1200)
+
+        def crossings(video):
+            data = array.array("h", subprocess.run([FFMPEG, "-v", "error", "-i", video["path"], "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+                                                   capture_output=True, check=True).stdout)
+            return sum((a < 0) != (b < 0) for a, b in zip(data[4000:12000], data[4001:12001]))
+        self.assertAlmostEqual(crossings(self.compare(low, high, True)), 1200, delta=40)
+        self.assertAlmostEqual(crossings(self.compare(low, high, True, sound="before")), 300, delta=20)
+        self.assertFalse(self.compare(low, high, True, sound="none")["props"]["has_audio"])
+        mute = self.compare(low, self.film("c.mp4", "blue", 1), True)
+        self.assertEqual((mute["props"]["sound_from"], mute["props"]["has_audio"]), ("before", True))
+
+    def test_the_bigger_version_sets_the_size(self):
+        small, big = self.still("a.png", "red"), self.still("b.png", "blue", "640x360")
+        props = self.compare(small, big, duration=0.2)["props"]
+        self.assertEqual((props["width"], props["height"], props["cropped"]), (640, 360, False))
+        props = self.compare(small, big, duration=0.2, largest_side=300)["props"]
+        self.assertEqual((props["width"], props["height"]), (300, 168))
+        self.assertTrue(self.compare(small, self.still("c.png", "blue", "200x200"), duration=0.2)["props"]["cropped"])
+
+    def test_labels_and_a_cutout_on_white(self):
+        cutout = self.clip("cut.png", "-f", "lavfi", "-i", "color=green@0:s=320x180,format=rgba", "-frames:v", "1")
+        red = self.still("a.png", "red", "320x180")
+        plain = self.compare(red, cutout, movement="middle", duration=0.2)
+        words = self.compare(red, cutout, movement="middle", duration=0.2, before_label="It's 50%: raw", after_label="B\\W")
+        picture, named = (self.pixels(video["path"], 32, 18)[0] for video in (plain, words))
+        self.assertTrue(all(value > 245 for value in picture[4 * 32 + 28][:3]), picture[4 * 32 + 28])
+        self.assertNotEqual(picture[32 + 2], named[32 + 2])
+        self.assertNotEqual(picture[32 + 29], named[32 + 29])
+
+    def test_a_phone_photo_stands_upright(self):
+        photo = self.still("a.jpg", "red", "300x200")
+        with open(photo, "rb") as f:
+            data = f.read()
+        turned = b"Exif\0\0MM\0*" + struct.pack(">IHHHIHHI", 8, 1, 0x0112, 3, 1, 6, 0, 0)
+        with open(photo, "wb") as f:
+            f.write(data[:2] + b"\xff\xe1" + struct.pack(">H", len(turned) + 2) + turned + data[2:])
+        props = self.compare(photo, self.still("b.png", "blue", "200x300"), duration=0.2)["props"]
+        self.assertEqual((props["width"], props["height"], props["cropped"]), (200, 300, False))
+
+    def test_an_animation_and_a_sound_file_are_refused(self):
+        red = self.still("a.png", "red")
+        moving = self.clip("m.gif", "-f", "lavfi", "-i", "testsrc=s=64x64:d=1:r=5")
+        with self.assertRaisesRegex(adapter.Stop, "second picture is an animation"):
+            self.compare(red, moving)
+        with self.assertRaisesRegex(adapter.Stop, "second file has no picture"):
+            self.compare(self.film("a.mp4", "red"), self.clip("s.wav", "-f", "lavfi", "-i", "sine=d=1"), True)
 
 
 if __name__ == "__main__":

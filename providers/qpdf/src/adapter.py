@@ -236,6 +236,23 @@ def _selected_pages(spec, total):
     return sorted(picked)
 
 
+def _shown_box(page):
+    """The part of a page that readers show, before it is turned: its crop box, kept inside the media box."""
+    media, shown = (sorted(map(float, box[0::2])) + sorted(map(float, box[1::2])) for box in (page.mediabox, page.cropbox))
+    left, right, bottom, top = max(media[0], shown[0]), min(media[1], shown[1]), max(media[2], shown[2]), min(media[3], shown[3])
+    if right <= left or top <= bottom:          # a crop box outside the page: readers fall back to the whole page
+        left, right, bottom, top = media
+    return left, bottom, right, top
+
+
+def _turn(page):
+    """How far readers turn a page clockwise: 0, 90, 180 or 270 degrees."""
+    node = page.obj
+    while "/Rotate" not in node and "/Parent" in node:      # a whole file can be turned at once
+        node = node["/Parent"]
+    return int(node.get("/Rotate", 0)) // 90 * 90 % 360
+
+
 def crop(inp, s, out_dir):
     out = os.path.join(out_dir, "cropped.pdf")
     left, bottom = float(s.get("left", 0)), float(s.get("bottom", 0))
@@ -246,15 +263,24 @@ def crop(inp, s, out_dir):
             raise ValueError("page selection does not match any pages")
         for index in selected:
             page = pdf.pages[index]
-            box = page.MediaBox
-            x0, y0, x1, y1 = map(float, box)
-            page_right = right or x1 - x0
-            page_top = top or y1 - y0
+            x0, y0, x1, y1 = _shown_box(page)
+            turn = _turn(page)
+            # The edges are those of the page as a reader shows it: inside an earlier crop, and turned.
+            wide, high = (y1 - y0, x1 - x0) if turn % 180 else (x1 - x0, y1 - y0)
+            page_right = right or wide
+            page_top = top or high
             if page_right <= left or page_top <= bottom:
                 raise ValueError("crop rectangle must have right greater than left and top greater than bottom")
-            if page_right > x1 - x0 or page_top > y1 - y0:
+            if page_right > wide + 1e-6 or page_top > high + 1e-6:
                 raise ValueError(f"crop rectangle exceeds page {index + 1}")
-            page.CropBox = [x0 + left, y0 + bottom, x0 + page_right, y0 + page_top]
+            # The same rectangle before the page is turned, which is how the file stores it.
+            box_left, box_bottom, box_right, box_top = {
+                0: (left, bottom, page_right, page_top),
+                90: (high - page_top, left, high - bottom, page_right),
+                180: (wide - page_right, high - page_top, wide - left, high - bottom),
+                270: (bottom, wide - page_right, page_top, wide - left),
+            }[turn]
+            page.CropBox = [x0 + box_left, y0 + box_bottom, x0 + box_right, y0 + box_top]
         pdf.save(out, deterministic_id=True)
         count = len(pdf.pages)
     return {"document": {"path": out, "format": "pdf",

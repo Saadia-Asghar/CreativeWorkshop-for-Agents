@@ -75,6 +75,50 @@ class QpdfTests(unittest.TestCase):
         with pikepdf.open(out["path"]) as pdf:
             self.assertEqual(list(map(float, pdf.pages[0].CropBox)), list(map(float, pdf.pages[0].MediaBox)))
 
+    def cropped(self, settings, **page):
+        """The crop box that a one-page PDF of 600 by 800 points gets, or the message when it is refused."""
+        source = os.path.join(self.tmp, "page.pdf")
+        with pikepdf.new() as pdf:
+            pdf.add_blank_page(page_size=(600, 800))
+            inherited = page.pop("Inherited", None)
+            for key, value in page.items():
+                pdf.pages[0].obj[f"/{key}"] = value
+            if inherited is not None:
+                pdf.Root.Pages.Rotate = inherited
+            pdf.save(source)
+        response = self.call({"method": "invoke", "params": {
+            "capability": "document.pdf.crop@1", "settings": settings,
+            "inputs": {"document": {"path": source, "format": "pdf"}}, "output_dir": tempfile.mkdtemp(dir=self.tmp),
+        }})[0]
+        if "error" in response:
+            return response["error"]["message"]
+        with pikepdf.open(response["result"]["outputs"]["document"]["path"]) as pdf:
+            return list(map(float, pdf.pages[0].CropBox))
+
+    def test_crop_measures_a_turned_page_as_it_is_shown(self):
+        # 100 points off the left and 50 off the bottom of what the reader sees, whichever way the page is stored.
+        for turn, expected in ((0, [100, 50, 600, 800]), (90, [0, 100, 550, 800]), (180, [0, 0, 500, 750]),
+                               (270, [50, 0, 600, 700]), (-90, [50, 0, 600, 700]), (450, [0, 100, 550, 800])):
+            with self.subTest(turn=turn):
+                self.assertEqual(self.cropped({"left": 100, "bottom": 50}, Rotate=turn), expected)
+        self.assertEqual(self.cropped({"left": 100, "bottom": 50}, Inherited=90), [0, 100, 550, 800])
+        # A page shown 800 wide can be cut at 700, and one shown 600 high cannot be cut at 700.
+        self.assertEqual(self.cropped({"left": 700}, Rotate=90), [0, 700, 600, 800])
+        self.assertEqual(self.cropped({"right": 700, "top": 300}, Rotate=270), [0, 100, 300, 800])
+        self.assertIn("exceeds page 1", self.cropped({"top": 700}, Rotate=90))
+
+    def test_crop_starts_from_what_an_earlier_crop_left(self):
+        earlier = pikepdf.Array([100, 200, 400, 600])
+        self.assertEqual(self.cropped({"left": 50, "bottom": 50}, CropBox=earlier), [150, 250, 400, 600])
+        self.assertEqual(self.cropped({}, CropBox=earlier), [100, 200, 400, 600])
+        self.assertEqual(self.cropped({"right": 250, "top": 300}, CropBox=earlier), [100, 200, 350, 500])
+        self.assertIn("exceeds page 1", self.cropped({"right": 301}, CropBox=earlier))
+        self.assertEqual(self.cropped({"left": 50, "bottom": 50}, CropBox=earlier, Rotate=90), [100, 250, 350, 600])
+        # Paper with a margin for the printer: the page is what readers show, not the sheet around it.
+        self.assertEqual(self.cropped({"left": 100}, MediaBox=pikepdf.Array([-20, -20, 620, 820]),
+                                      CropBox=pikepdf.Array([0, 0, 600, 800])), [100, 0, 600, 800])
+        self.assertEqual(self.cropped({"left": 10}, CropBox=pikepdf.Array([-50, 700, 300, 900])), [10, 700, 300, 800])
+
     def test_crop_rejects_invalid_bounds_and_page_selection(self):
         for settings, expected in (({"left": 5, "bottom": 5, "right": 5, "top": 10}, "crop rectangle"),
                                    ({"left": 0, "bottom": 0, "right": 9999, "top": 10}, "exceeds page"),
