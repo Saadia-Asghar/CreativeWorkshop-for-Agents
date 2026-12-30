@@ -16,6 +16,8 @@ import typst
 
 ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "adapter.py")
 sys.path.insert(0, os.path.dirname(ADAPTER))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_crossword import CrosswordTests  # noqa: E402,F401
 
 
 class TypstTests(unittest.TestCase):
@@ -283,6 +285,194 @@ class CalendarTests(unittest.TestCase):
         with zipfile.ZipFile(self.photos, "w") as archive:
             archive.writestr("a.jpg", "not a picture")
         self.assertIn("a.jpg is not a JPEG", self.calendar()[0])
+
+
+def gray(png):
+    """The brightness of every pixel of a PNG typst made, row by row, 0 for black and 255 for white."""
+    width, height, _depth, kind = struct.unpack(">IIBB", png[16:26])
+    step, data, at = {0: 1, 2: 3, 4: 2, 6: 4}[kind], b"", 8
+    while at < len(png):
+        size, name = struct.unpack(">I4s", png[at:at + 8])
+        data += png[at + 8:at + 8 + size] if name == b"IDAT" else b""
+        at += 12 + size
+    data, stride, rows, above = zlib.decompress(data), width * step, [], bytearray(width * step)
+    for y in range(height):
+        method, line = data[y * (stride + 1)], bytearray(data[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+        for x in range(stride):
+            a, b, c = (line[x - step] if x >= step else 0), above[x], (above[x - step] if x >= step else 0)
+            guess = (0, a, b, (a + b) // 2, min((a, b, c), key=lambda v: (abs(a + b - c - v), (a, b, c).index(v))))
+            line[x] = (line[x] + guess[method]) & 255
+        rows.append(line[0::step])
+        above = line
+    return rows
+
+
+FONTS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(ADAPTER)))),
+                     "conformance", "fixtures", "font")
+
+
+class LabelTests(unittest.TestCase):
+    MM = 5      # pixels in a millimetre when a sheet is drawn at 127 pixels an inch
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        import labels
+        self.plan = labels.plan
+
+    def labels(self, listing, font=None, **settings):
+        """The PDF, what is known about it and the folder it is in, or the message when there are none."""
+        inputs = {"list": {"path": os.path.join(self.tmp, "list.csv")}}
+        with open(inputs["list"]["path"], "w", encoding="utf-8", newline="") as f:
+            f.write(listing)
+        if font:
+            inputs["font"] = {"path": font}
+        out = tempfile.mkdtemp(dir=self.tmp)
+        line = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+            "capability": "document.generate.labels@1", "settings": settings, "inputs": inputs, "output_dir": out}})
+        done = subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER], input=line + "\n", capture_output=True,
+                              text=True, encoding="utf-8")
+        reply = json.loads(done.stdout)
+        if "error" in reply:
+            return reply["error"]["message"], None, out
+        document = reply["result"]["outputs"]["document"]
+        with open(document["path"], "rb") as f:
+            return f.read(), document["props"], out
+
+    def sheets(self, out):
+        """Every sheet as it is printed, from the same source as the PDF."""
+        pages = typst.compile(os.path.join(out, "labels.typ"), format="png", ppi=127)
+        return [gray(page) for page in ([pages] if isinstance(pages, bytes) else pages)]
+
+    def test_labels_sit_where_the_sheet_has_them(self):
+        names = "name\n" + "".join(f"Guest {n}\n" for n in range(21))
+        sheet, placed, _ = self.plan(names, {"sheet": "a4-21"})
+        self.assertEqual((placed[0]["x"], placed[0]["y"]), (sheet["left"], sheet["top"]))
+        self.assertAlmostEqual(placed[0]["x"], 7.21, places=2)      # L7160: 7.21 mm from the side, 15.15 from the top
+        self.assertAlmostEqual(placed[0]["y"], 15.15, places=2)
+        self.assertAlmostEqual(placed[20]["x"] + sheet["width"], 202.79, places=2)
+        self.assertAlmostEqual(placed[20]["y"] + sheet["height"], 281.85, places=2)
+        for name, x, y in (("letter-30", 4.7625, 12.7), ("letter-80", 7.14375, 12.7), ("a4-65", 4.67, 10.7)):
+            first = self.plan(names, {"sheet": name})[1][0]
+            self.assertAlmostEqual(first["x"], x, places=2, msg=name)
+            self.assertAlmostEqual(first["y"], y, places=2, msg=name)
+        moved = self.plan(names, {"sheet": "a4-21", "shift_x_mm": 1.5, "shift_y_mm": -1})[1][0]
+        self.assertAlmostEqual(moved["x"], 8.71, places=2)
+        self.assertAlmostEqual(moved["y"], 14.15, places=2)
+
+        pdf, props, out = self.labels(names, outlines=True)
+        self.assertEqual((props["labels"], props["sheets"]), (21, 1))
+        width, height = map(float, re.search(rb"/MediaBox\s*\[0 0 ([\d.]+) ([\d.]+)\]", pdf).groups())
+        self.assertAlmostEqual(width / 72 * 25.4, 210, places=2)
+        self.assertAlmostEqual(height / 72 * 25.4, 297, places=2)
+        page = self.sheets(out)[0]
+
+        def edge(line, at):
+            """The darkest pixel near a millimetre on a line across the sheet, in millimetres."""
+            near = range(round(at * self.MM) - 3, round(at * self.MM) + 4)
+            darkest = min(near, key=line.__getitem__)
+            self.assertLess(line[darkest], 240, f"no edge drawn near {at} mm")
+            return darkest / self.MM
+
+        across = page[round((15.15 + 38.1 / 2) * self.MM)]
+        for left in (7.21, 73.25, 139.29):
+            self.assertAlmostEqual(edge(across, left), left, delta=0.25)
+            self.assertAlmostEqual(edge(across, left + 63.5), left + 63.5, delta=0.25)
+        down = [row[round((7.21 + 63.5 / 2) * self.MM)] for row in page]
+        for top in (15.15 + n * 38.1 for n in range(8)):
+            self.assertAlmostEqual(edge(down, top), top, delta=0.25)
+
+    def test_a_line_with_empty_columns_is_left_out_and_a_cell_keeps_its_lines(self):
+        text = ('name,company,street,city,postcode\nAda,,12 Square,London,SW1\n'
+                'Charles,Engines Ltd,"1 Dorset St\nMarylebone",London,W1U\n')
+        placed = self.plan(text, {"text": "{name}\\n{company}\\n{street}\\n{city} {postcode}"})[1]
+        self.assertEqual(placed[0]["lines"], ["Ada", "12 Square", "London SW1"])
+        self.assertEqual(placed[1]["lines"], ["Charles", "Engines Ltd", "1 Dorset St", "Marylebone", "London W1U"])
+        self.assertEqual(self.plan(text, {})[1][0]["lines"], ["Ada", "12 Square", "London", "SW1"])
+        placed = self.plan("Ada;London\nCharles;Paris\n", {"headings": False, "text": "{2}: {1} ({row})"})[1]
+        self.assertEqual([label["lines"] for label in placed], [["London: Ada (1)"], ["Paris: Charles (2)"]])
+        _, placed, empty = self.plan("name;city\nAda;Paris\n;Rome\n", {"text": "{name}"})
+        self.assertEqual(([label["row"] for label in placed], empty), ([2], 1))
+        # words are printed as they are, never read as commands
+        pdf = self.labels("name\n#set page(width: 30mm)\n")[0]
+        self.assertAlmostEqual(float(re.search(rb"/MediaBox\s*\[0 0 ([\d.]+)", pdf)[1]) / 72 * 25.4, 210, places=2)
+
+    def test_start_and_copies_carry_on_to_the_next_sheet(self):
+        placed = self.plan("name\nAda\nBob\n", {"start": 20, "copies": 2})[1]
+        seen = [(label["page"], round(label["x"], 2), round(label["y"], 2), label["lines"]) for label in placed]
+        self.assertEqual(seen, [(0, 73.25, 243.75, ["Ada"]), (0, 139.29, 243.75, ["Ada"]),
+                                (1, 7.21, 15.15, ["Bob"]), (1, 73.25, 15.15, ["Bob"])])
+        pdf, props, _ = self.labels("name\nAda\nBob\n", start=20, copies=2)
+        self.assertEqual((props["labels"], props["sheets"]), (4, 2))
+        self.assertEqual(len(re.findall(rb"/Type\s*/Page\b", pdf)), 2)
+
+    def test_more_words_are_set_smaller_and_stay_inside_their_label(self):
+        text = "name\nEngines\n" + "Engines " * 5 + "\n"
+        sheet, placed, _ = self.plan(text, {"sheet": "letter-80"})
+        _, _, out = self.labels(text, sheet="letter-80")
+        page, inks = self.sheets(out)[0], []
+        for label in placed:
+            left, top = (label["x"] + 2) * self.MM - 1, (label["y"] + 2) * self.MM - 1
+            right, bottom = left + (sheet["width"] - 4) * self.MM + 2, top + (sheet["height"] - 4) * self.MM + 2
+            inks.append([(x, y) for y, row in enumerate(page) for x, shade in enumerate(row) if shade < 128
+                         and left <= x <= right and top <= y <= bottom])
+        everywhere = sum(shade < 128 for row in page for shade in row)
+        self.assertEqual(everywhere, sum(map(len, inks)), "words outside the inner edge of their label")
+        tallest = [max(y for _, y in ink) - min(y for _, y in ink) for ink in inks]
+        self.assertGreater(tallest[0], tallest[1] * 1.5)        # one word keeps 12 points, five are set smaller
+        widest = max(x for x, _ in inks[1]) - min(x for x, _ in inks[1])
+        self.assertGreater(widest, (sheet["width"] - 4) * self.MM * 0.9)     # and fill the label from side to side
+        self.assertIn("row 3 does not fit", self.labels("name\nAda\n" + "x" * 150 + "\n", sheet="letter-80")[0])
+
+    def test_right_to_left_labels_start_on_the_right_and_keep_their_postcode_in_order(self):
+        import adapter
+        placed = self.plan("name,code\nیہ اردو ہے,54000\nAda,54000\n", {}, adapter._language)[1]
+        self.assertEqual((placed[0]["lang"], placed[0]["lines"]), ("ur", ["یہ اردو ہے", "\u206654000\u2069"]))
+        self.assertEqual((placed[1]["lang"], placed[1]["lines"]), ("", ["Ada", "54000"]))
+        text = "name,code\nשלום עולם,12345\nAda,12345\n"        # the built-in font has Hebrew on every computer
+        sheet, placed, _ = self.plan(text, {})
+        page = self.sheets(self.labels(text)[2])[0]
+        for label, side in zip(placed, ("right", "left")):
+            band = range(round(label["y"] * self.MM), round((label["y"] + sheet["height"]) * self.MM))
+            columns = range(round(label["x"] * self.MM), round((label["x"] + sheet["width"]) * self.MM))
+            ink = [x for y in band for x in columns if page[y][x] < 128]
+            if side == "right":
+                self.assertAlmostEqual(max(ink) / self.MM, label["x"] + sheet["width"] - 2, delta=0.6)
+            else:
+                self.assertAlmostEqual(min(ink) / self.MM, label["x"] + 2, delta=0.6)
+
+    def test_letters_no_font_has_are_named_instead_of_printed_as_boxes(self):
+        message = self.labels("name\nAda \U0002FFFD\nBob \U0003FFFD and \U0002FFFD\n")[0]
+        self.assertIn("\U0002FFFD \U0003FFFD", message)
+        self.assertIn("--font", message)
+        with open(os.path.join(self.tmp, "font.ttf"), "w") as f:
+            f.write("not a font")
+        mac_only = os.path.join(FONTS, "sample.ttf")      # its names are stored for old Macs only
+        for font in (os.path.join(self.tmp, "font.ttf"), mac_only):
+            self.assertIn("font cannot be read", self.labels("name\nAda\n", font=font)[0])
+
+    def test_a_font_of_your_own_writes_the_labels(self):
+        pdf, props, _ = self.labels("name\nBatch\nThe cab\n", font=os.path.join(FONTS, "windows-names.ttf"))
+        self.assertEqual(set(re.findall(rb"/BaseFont\s*/[A-Z]{6}\+([^/\s]+)", pdf)), {b"WorkshopSample-Regular"})
+
+    def test_the_same_list_gives_the_same_pdf(self):
+        text = "name,city\nAda,London\nשלום,ירושלים\n"
+        self.assertEqual(self.labels(text, outlines=True)[0], self.labels(text, outlines=True)[0])
+
+    def test_refuses_what_cannot_be_printed(self):
+        for text, settings, words in (
+                ("name\n" + "Ada\n" * 21, {"start": 22}, "start can be 1 to 21"),
+                ("name\nAda\n", {"sheet": "custom", "columns": 4}, "more than the 210 by 297 mm paper"),
+                ("name\nAda\n", {"sheet": "letter-80", "padding_mm": 7}, "leaves no room"),
+                ("", {}, "the list is empty"),
+                ("name\n", {}, "headings but no rows"),
+                ("name,Name\nAda,Bob\n", {}, "a heading of its own"),
+                ("name\nAda,Bob\n", {}, "row 2 has 2 cells"),
+                ("name\nAda\n", {"text": "{nme}"}, "no column named nme. The list has: name"),
+                ("name\n" + "Ada\n" * 21, {"copies": 1000}, "more than the 20000"),
+                ('name\n"Ada\n', {}, "cannot be read near line")):
+            with self.subTest(words=words):
+                self.assertIn(words, self.labels(text, **settings)[0])
 
 
 class FlipbookTests(unittest.TestCase):

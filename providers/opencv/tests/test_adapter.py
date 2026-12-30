@@ -22,6 +22,9 @@ import adapter  # noqa: E402
 import global_motion as motion  # noqa: E402
 sys.path.insert(0, HERE)
 from test_continuation import JoinContinuation  # noqa: E402,F401
+from test_motion_blur import MotionBlur  # noqa: E402,F401
+from test_texture_shimmer import TextureShimmer  # noqa: E402,F401
+from test_twin_takes import TwinTakes  # noqa: E402,F401
 
 SIZE = (1000, 1000)
 
@@ -811,6 +814,95 @@ class Panorama(unittest.TestCase):
             self.assertEqual(photos.profile(f.read()), icc)
 
 
+class LongScreenshot(unittest.TestCase):
+    """A page of lines seen through a phone: a bar with a clock on top, a bar at the bottom and a round button over the page."""
+    WIDE, HIGH, TOP, BOTTOM = 300, 500, 50, 40
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.dir, random = tmp.name, np.random.default_rng(8)
+        cls.page = np.full((1600, cls.WIDE, 3), 240, np.uint8)
+        for y in range(20, 1590, 26):
+            words = "".join(chr(97 + n) for n in random.integers(0, 26, int(random.integers(4, 22))))
+            cv2.putText(cls.page, words, (12, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (30, 30, 30), 1, cv2.LINE_AA)
+        cls.screens = [cls.screen(y, n) for n, y in enumerate((0, 270, 560, 850))]
+
+    @classmethod
+    def save(cls, name, picture):
+        path = os.path.join(cls.dir, name)
+        cv2.imwrite(path, picture)
+        return path
+
+    @classmethod
+    def screen(cls, y, minute, kind="png", bars=True, page=None):
+        page = cls.page if page is None else page
+        if not bars:
+            return cls.save(f"plain{y}.{kind}", page[y:y + cls.HIGH])
+        view = np.full((cls.HIGH, cls.WIDE, 3), 90, np.uint8)
+        view[cls.TOP:-cls.BOTTOM] = page[y:y + cls.HIGH - cls.TOP - cls.BOTTOM]
+        cv2.putText(view, f"9:4{minute}", (8, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (255, 255, 255), 1)
+        cv2.putText(view, "Title", (8, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 1)
+        cv2.putText(view, "Message", (8, cls.HIGH - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+        cv2.circle(view, (cls.WIDE - 40, cls.HIGH - 80), 18, (60, 160, 60), -1)
+        return cls.save(f"screen{y}-{minute}.{kind}", view)
+
+    def join(self, first, following, *more, **settings):
+        return Panorama.call(self, "image.composite.long-screenshot@1", first, {"extra_images": ",".join(more), **settings},
+                             following=following)
+
+    def picture(self, reply):
+        self.assertIn("image", reply, reply)
+        page = cv2.imread(reply["image"]["path"])
+        self.assertEqual(page.shape[:2], (reply["image"]["props"]["height"], reply["image"]["props"]["width"]))
+        return page
+
+    def test_every_line_is_there_once(self):
+        made = self.picture(self.join(*self.screens))
+        end = 850 + self.HIGH - self.TOP - self.BOTTOM
+        self.assertEqual(made.shape[0], self.TOP + end + self.BOTTOM)
+        body, true = made[self.TOP:-self.BOTTOM], self.page[:end]
+        self.assertTrue(np.array_equal(body[:end - 70], true[:end - 70]))         # the button is left only at the very end
+        self.assertTrue(np.array_equal(made[:self.TOP], cv2.imread(self.screens[0])[:self.TOP]))
+        self.assertTrue(np.array_equal(made[-self.BOTTOM:], cv2.imread(self.screens[-1])[-self.BOTTOM:]))
+
+    def test_bars_can_be_left_out_without_losing_a_line(self):
+        for screens in (self.screens, self.screens[:2]):
+            made = self.picture(self.join(*screens, bars="remove"))
+            end = {4: 850, 2: 270}[len(screens)] + self.HIGH - self.TOP - self.BOTTOM
+            lines = np.flatnonzero((self.page[:end - 70] < 200).any(axis=(1, 2)))
+            above = end - made.shape[0]             # only empty rows may go with the bar
+            self.assertTrue(0 <= above <= lines[0], above)
+            self.assertTrue(np.array_equal(made[:-70], self.page[above:end - 70]))
+
+    def test_last_screen_first(self):
+        there, back = self.join(*self.screens), self.join(*self.screens[::-1])
+        self.assertTrue(np.array_equal(self.picture(there), self.picture(back)))
+
+    def test_jpeg_screenshots_without_bars(self):
+        made = self.picture(self.join(*(self.screen(y, 0, "jpg", bars=False) for y in (0, 333, 700))))
+        self.assertEqual(made.shape[0], 700 + self.HIGH)
+        self.assertLess(np.abs(made.astype(int) - self.page[:len(made)]).mean(), 3)
+
+    def test_the_same_screen_twice_adds_nothing(self):
+        again = self.screen(270, 7)
+        reply = self.join(self.screens[0], self.screens[1], again, self.screens[2])
+        self.assertEqual((reply["image"]["props"]["used"], reply["image"]["props"]["screenshots"]), (3, 4))
+        self.assertEqual(self.picture(reply).shape, self.picture(self.join(*self.screens[:3])).shape)
+        self.assertIn("same part", self.join(self.screens[1], again)["message"])
+
+    def test_what_does_not_fit_is_explained(self):
+        gap = self.join(self.screens[0], self.screens[1], self.screens[3])
+        self.assertEqual(gap["code"], "input.unsuitable")
+        self.assertIn("screen270-1.png and screen850-3.png", gap["message"])
+        narrow = self.save("narrow.png", self.page[:400, :200])
+        self.assertIn("narrow.png 200", self.join(self.screens[0], narrow)["message"])
+        same = np.tile(self.page[:52], (20, 1, 1))
+        repeats = [self.screen(y, n, page=same) for n, y in enumerate((0, 110))]
+        self.assertIn("more than one way", self.join(*repeats)["message"])
+
+
 class MergeExposures(unittest.TestCase):
     """A room and a window: the left half is far darker than the right, so no single photo shows both."""
 
@@ -898,6 +990,214 @@ class MergeExposures(unittest.TestCase):
         self.assertIn("same colour profile", self.merge(tagged[0], self.bright)["message"])
         with open(self.merge(*tagged)["image"]["path"], "rb") as f:
             self.assertEqual(photos.profile(f.read()), icc)
+
+
+class ColorDrift(unittest.TestCase):
+    @staticmethod
+    def scene(seed, height=120, width=200):
+        rng = np.random.default_rng(seed)
+        coarse = rng.integers(40, 190, (height // 12, width // 12, 3), dtype=np.uint8)
+        return cv2.GaussianBlur(cv2.resize(coarse, (width, height), interpolation=cv2.INTER_NEAREST), (5, 5), 0)
+
+    def test_known_drift_is_removed_while_the_camera_and_a_person_move(self):
+        import color_drift
+
+        for seed, pan, anchor in ((1, 0, 0), (2, 0, 15), (3, 2, 0), (4, 2, 47), (5, 3, 24)):
+            with self.subTest(seed=seed, pan=pan, anchor=anchor):
+                wide = self.scene(seed, width=400)
+                clean = np.stack([wide[:, pan * i:pan * i + 200] for i in range(48)]).copy()
+                for i, frame in enumerate(clean):
+                    frame[40:100, 20 + 2 * i:50 + 2 * i] = (45, 60, 185)
+                rng = np.random.default_rng(seed)
+                gain, offset = rng.uniform(-0.15, 0.15, 3), rng.uniform(-9, 9, 3)
+                time = (np.arange(48) - anchor)[:, None, None, None] / 47
+                drifted = np.clip(np.rint(clean * (1 + time * gain) + time * offset), 0, 255).astype(np.uint8)
+                gains, offsets, agreement = color_drift.estimate(iter(drifted), anchor, 24)
+                fixed = np.array(list(color_drift.render((f for f in drifted), gains, offsets, anchor, 1)))
+                before, after = (np.abs(v.astype(float) - clean).mean() for v in (drifted, fixed))
+                self.assertLess(after, 0.25 * before)
+                self.assertGreater(agreement, 0.5)
+                np.testing.assert_array_equal(fixed[anchor], clean[anchor])
+
+    def test_a_shot_without_drift_is_left_as_it_is(self):
+        import color_drift
+
+        still = self.scene(6)
+        frames = [still.copy() for _ in range(30)]
+        for i, frame in enumerate(frames):
+            frame[30:90, 4 * i:4 * i + 50] = (30, 200, 230)          # something bright passing by is not drift
+        gains, offsets, _ = color_drift.estimate(iter(frames), 0, 24)
+        fixed = np.array(list(color_drift.render((f for f in frames), gains, offsets, 0, 1)))
+        self.assertLess(np.abs(fixed.astype(int) - np.array(frames)).mean(), 0.3)
+
+    def test_refuses_a_cut_and_an_abrupt_light_change(self):
+        import color_drift
+
+        first, other = self.scene(7), self.scene(8)
+        with self.assertRaisesRegex(color_drift.Unsuitable, "frame 12 .*as after a cut"):
+            color_drift.estimate([first] * 12 + [other] * 12, 0, 24)
+        with self.assertRaisesRegex(color_drift.Unsuitable, "frame 12 .*abruptly"):
+            color_drift.estimate([first] * 12 + [first + 30] * 12, 0, 24)
+
+    def test_provider_keeps_frame_count_and_audio(self):
+        from surface import ffmpeg
+
+        path = os.path.join(FIXTURES, "video", "color-drift.mkv")
+        with tempfile.TemporaryDirectory() as output:
+            source = os.path.join(output, "with-audio.mkv")
+            subprocess.run([ffmpeg(), "-v", "error", "-i", path, "-f", "lavfi", "-i",
+                            "sine=frequency=440:duration=6", "-map", "0:v:0", "-map", "1:a:0",
+                            "-c:v", "copy", "-c:a", "pcm_s16le", source], check=True)
+            settings = {"anchor": 1.0, "strength": 1}
+            params = {"capability": "video.restore.color-drift@1", "inputs": {"video": {"path": source}},
+                      "settings": settings, "output_dir": output}
+            result = adapter.invoke(params)["outputs"]
+            with open(result["report"]["path"], encoding="utf-8") as file:
+                report = json.load(file)
+            self.assertEqual(report["anchor_frame"], 12)
+            self.assertEqual(report["frame_count"], 72)
+            self.assertTrue(result["video"]["props"]["has_audio"])
+
+            def background_change(filename):
+                video = cv2.VideoCapture(filename)
+                try:
+                    self.assertAlmostEqual(video.get(cv2.CAP_PROP_FPS), 12, places=2)
+                    patches = []
+                    while True:
+                        ok, frame = video.read()
+                        if not ok:
+                            break
+                        # The moving square never enters these rows.
+                        patches.append(frame[:24].astype(np.int16))
+                    self.assertEqual(len(patches), 72)
+                    return np.abs(np.array(patches) - patches[12]).mean()
+                finally:
+                    video.release()
+
+            corrected_drift = background_change(result["video"]["path"])
+            input_drift = background_change(source)
+            self.assertLess(corrected_drift, input_drift * 0.5)
+            settings["anchor"] = 20
+            with self.assertRaisesRegex(adapter.ProviderError, "anchor time"):
+                adapter.invoke(params)
+
+
+class BackgroundLock(unittest.TestCase):
+    def test_builds_exact_plate_and_preserves_every_masked_pixel(self):
+        from background_lock import build_plate, composite
+        from removal import Stack
+
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "frames")
+            for seed in range(20):
+                with self.subTest(seed=seed):
+                    rng = np.random.default_rng(seed)
+                    original = rng.integers(30, 200, (24, 48, 3), dtype=np.uint8)
+                    with Stack(path, (24, 48, 4)) as stack:
+                        for index in range(9):
+                            picture = (original.astype(np.int16) + (index % 3 - 1) * 5).astype(np.uint8)
+                            mask = np.zeros((24, 48), dtype=np.uint8)
+                            mask[9:15, 4 * index:4 * index + 4] = 255
+                            picture[mask != 0] = (220, 30, 75)
+                            stack.add(np.dstack((picture, mask)))
+                        plate, locked, report = build_plate(stack, 3)
+                        self.assertTrue(locked.all())
+                        # The background outside the foreground's path has balanced observations.
+                        np.testing.assert_array_equal(plate[:9], original[:9])
+                        self.assertEqual(report["minimum_visible_frames"], 8)
+                        for index in range(stack.count):
+                            data = stack[index]
+                            picture, mask = data[..., :3], data[..., 3]
+                            locked = composite(picture, mask, plate, 0)
+                            np.testing.assert_array_equal(locked[mask != 0], picture[mask != 0])
+                            np.testing.assert_array_equal(locked[mask == 0], plate[mask == 0])
+                            soft = composite(picture, mask, plate, 3)
+                            np.testing.assert_array_equal(soft[mask != 0], picture[mask != 0])
+
+    def test_leaves_rarely_visible_background_out_of_the_plate(self):
+        from background_lock import build_plate
+        from removal import Stack
+
+        with tempfile.TemporaryDirectory() as work:
+            with Stack(os.path.join(work, "frames"), (12, 12, 4)) as stack:
+                for index in range(6):
+                    data = np.full((12, 12, 4), 90, dtype=np.uint8)
+                    data[..., 3] = 0
+                    data[2:4, 2:4, 3] = 255                        # never uncovered
+                    data[6:8, 6:8, 3] = 255 if index < 4 else 0    # uncovered twice
+                    data[9, 9, 3] = 255 if index < 3 else 0        # uncovered three times
+                    stack.add(data)
+                _, locked, report = build_plate(stack, 3)
+        self.assertFalse(locked[2:4, 2:4].any())
+        self.assertFalse(locked[6:8, 6:8].any())
+        self.assertTrue(locked[9, 9])
+        self.assertEqual(report, {"background_pixels": 136, "always_protected_pixels": 4,
+                                  "rarely_visible_pixels": 4, "minimum_visible_frames": 3})
+
+    def test_refuses_insufficient_visibility(self):
+        from background_lock import Unsuitable, build_plate
+        from removal import Stack
+
+        with tempfile.TemporaryDirectory() as work:
+            with Stack(os.path.join(work, "frames"), (9, 9, 4)) as stack:
+                for index in range(5):
+                    data = np.zeros((9, 9, 4), dtype=np.uint8)
+                    data[..., 3] = 255 if index < 4 else 0
+                    stack.add(data)
+                with self.assertRaisesRegex(Unsuitable, "too little of the background"):
+                    build_plate(stack, 3)
+
+    def test_camera_check_rejects_pan_and_cut(self):
+        from background_lock import CameraCheck, Unsuitable
+
+        rng = np.random.default_rng(16)
+        first = rng.integers(0, 100, (120, 160, 3), dtype=np.uint8)
+        mask = np.zeros(first.shape[:2], dtype=np.uint8)
+        motion = CameraCheck(first, mask)
+        motion.check(first, mask)
+        self.assertEqual(motion.checked, 1)
+        shifted = cv2.warpAffine(first, np.float32([[1, 0, 7], [0, 1, 0]]), (160, 120))
+        with self.assertRaisesRegex(Unsuitable, "camera appears to move"):
+            motion.check(shifted, mask)
+        with self.assertRaisesRegex(Unsuitable, "background changes too much"):
+            motion.check(first + 120, mask)
+
+    def test_encodes_video_with_sound_and_reports_plate_visibility(self):
+        from surface import Clip, ffmpeg
+
+        source = os.path.join(FIXTURES, "video", "background-wobble.mkv")
+        mask = os.path.join(FIXTURES, "video", "background-mask.mkv")
+        with tempfile.TemporaryDirectory() as output:
+            with_audio = os.path.join(output, "with-audio.mkv")
+            subprocess.run([ffmpeg(), "-v", "error", "-i", source, "-f", "lavfi", "-i",
+                            "sine=frequency=440:duration=1.75", "-map", "0:v:0", "-map", "1:a:0",
+                            "-c:v", "copy", "-c:a", "pcm_s16le", with_audio], check=True)
+            settings = {"minimum_observations": 3, "edge_softness": 0}
+            params = {"capability": "video.restore.lock-background@1",
+                      "inputs": {"video": {"path": with_audio}, "mask": {"path": mask}},
+                      "settings": settings, "output_dir": output}
+            result = adapter.invoke(params)["outputs"]
+            with open(result["report"]["path"], encoding="utf-8") as file:
+                report = json.load(file)
+            self.assertEqual(report["frame_count"], 21)
+            self.assertEqual(report["background_pixels"], 80 * 48)
+            self.assertEqual(report["minimum_visible_frames"], 18)
+            self.assertTrue(result["video"]["props"]["has_audio"])
+            video = Clip(result["video"]["path"])
+            self.assertAlmostEqual(video.fps, 12, places=2)
+            corrected = np.array(list(video), dtype=np.int16)
+            original = np.array(list(Clip(source)), dtype=np.int16)
+            self.assertEqual(corrected.shape, original.shape)
+            # Rows above the mask path show how much background is still moving.
+            after = np.abs(np.diff(corrected[:, :12], axis=0)).mean()
+            before = np.abs(np.diff(original[:, :12], axis=0)).mean()
+            self.assertLess(after, before * 0.3)
+            mismatch = os.path.join(output, "short-mask.mkv")
+            subprocess.run([ffmpeg(), "-v", "error", "-i", mask, "-t", "1",
+                            "-c:v", "copy", mismatch], check=True)
+            params["inputs"]["mask"]["path"] = mismatch
+            with self.assertRaisesRegex(adapter.ProviderError, "different frame counts"):
+                adapter.invoke(params)
 
 
 class BrightenFaces(unittest.TestCase):

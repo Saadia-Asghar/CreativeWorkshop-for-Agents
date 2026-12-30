@@ -19,6 +19,8 @@ from pathlib import PureWindowsPath
 from urllib.parse import unquote, unquote_plus
 
 import fitz
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import table_of_contents  # noqa: E402
 from fitz import mupdf
 from PIL import Image, ImageChops, ImageCms, ImageFilter, ImageMath, ImageOps, ImageSequence
 
@@ -2059,6 +2061,66 @@ def pdf_compare_text(inp, s, out_dir, revised):
         return text_compare.write(original, updated, s, out_dir)
 
 
+def _ink(page):
+    """The share of a page that is written on. Paper may be yellow or gray, and scans have specks, shadows along
+    their edges and pale writing that shines through from the other side: none of that counts."""
+    picture = page.get_pixmap(dpi=72, colorspace=fitz.csGRAY, alpha=False)
+    image = Image.frombytes("L", (picture.width, picture.height), picture.samples)
+    x, y = max(1, round(image.width * 0.03)), max(1, round(image.height * 0.03))
+    if image.width > 4 * x and image.height > 4 * y:
+        image = image.crop((x, y, image.width - x, image.height - y))
+    shades = image.histogram()
+    count, paper, seen = image.width * image.height, 255, 0
+    for shade in range(255, -1, -1):        # the shade of the paper: half of the page is at least that bright
+        seen += shades[shade]
+        if seen * 2 >= count:
+            paper = shade
+            break
+    dark = paper < 100                      # a black page is printed all over, not empty
+    marks = image.point(lambda shade: 255 if shade < paper - 45 else 0)
+    solid = marks.filter(ImageFilter.MinFilter(3)).histogram()[255] * 9     # wider than two dots
+    lines = marks.filter(ImageFilter.BoxBlur(1)).histogram()
+    drawn = sum(lines[85:])                 # at least three marks close together, such as letters and thin lines
+    return 1.0 if dark else max(solid, drawn) / count
+
+
+def _untouched(page):
+    """Whether the page has one even shade up to its edges. The strictest look: a speck or the palest word is content."""
+    picture = page.get_pixmap(dpi=144, colorspace=fitz.csRGB, alpha=False)
+    shades = Image.frombytes("RGB", (picture.width, picture.height), picture.samples).getextrema()
+    return all(low == high for low, high in shades) and min(low for low, _ in shades) >= 100      # dark all over is printed
+
+
+def pdf_remove_blank_pages(inp, s, out_dir):
+    least = float(s.get("tolerance", 0.002)) / 100
+    out = os.path.join(out_dir, "document.pdf")
+    with fitz.open(inp) as doc:
+        _require_unlocked(doc)
+        if not doc.is_pdf or not len(doc):
+            raise ValueError("needs a PDF with at least one page")
+        empty = []
+        for page in doc:
+            # A note or a form field is content, also when nothing is drawn yet.
+            if next(page.annots() or (), None) or next(page.widgets() or (), None):
+                continue
+            if _ink(page) <= least if least else _untouched(page):
+                empty.append(page.number)
+        count = len(doc)
+        if len(empty) == count:
+            raise ValueError("every page is empty, so nothing would be left. If they hold very faint writing, set "
+                             "tolerance to 0")
+        if s.get("keep_pairs", False):      # a sheet of paper goes only when both of its sides are empty
+            gone = set(empty)
+            empty = [n for n in empty if (n ^ 1) in gone or (n ^ 1) >= count]
+        if empty:
+            doc.delete_pages(empty)
+        doc.save(out, garbage=3, deflate=True, no_new_id=True)
+        left = len(doc)
+    return {"document": {"path": out, "format": "pdf", "props": {
+        "format": "pdf", "pages": left, "removed": len(empty), "removed_pages": [n + 1 for n in empty],
+        "bytes": os.path.getsize(out)}}}
+
+
 def _print_boxes(page, obj, min_bleed, issues):
     """Compare boxes in unrotated PDF coordinates, then size the finished sheet."""
     unit = mupdf.pdf_dict_gets(obj, "UserUnit")
@@ -2186,6 +2248,12 @@ def image_to_cross_stitch(inp, s, out_dir):
     return cross_stitch.write(inp, s, out_dir)
 
 
+def pdf_trim_margins(inp, s, out_dir):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # tools run isolated: name our own folder
+    import margins
+    return margins.write(inp, s, out_dir)
+
+
 def pdf_grayscale(inp, s, out_dir):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # tools run isolated: name our own folder
     import grayscale
@@ -2205,11 +2273,14 @@ HANDLERS = {
     "document.compare.text": pdf_compare_text,
     "document.pdf.preflight": pdf_preflight,
     "document.pdf.booklet": pdf_booklet,
+    "document.pdf.trim-margins": pdf_trim_margins,
     "document.pdf.impose": pdf_impose,
     "document.pdf.mini-zine": pdf_mini_zine,
     "document.pdf.interleave": pdf_interleave,
+    "document.pdf.remove-blank-pages": pdf_remove_blank_pages,
     "document.pdf.bookmarks": pdf_bookmarks,
     "document.pdf.split-bookmarks": pdf_split_bookmarks,
+    "document.pdf.table-of-contents": table_of_contents.build,
     "document.scan.cleanup": scan_cleanup,
     "vector.convert.to-svg": vector_to_svg,
     "document.extract.attachments": extract_attachments,
@@ -2270,7 +2341,7 @@ def main():
                 fix = "use a PDF with files attached, each under its own plain file name"
             elif (req.get("params") or {}).get("capability", "").split("@")[0] == "image.convert.pdf":
                 fix = "open the named picture in an image viewer, save it again as JPEG or PNG and retry"
-            elif capability == "document.pdf.grayscale":
+            elif capability in ("document.pdf.grayscale", "document.pdf.trim-margins"):
                 fix = "use a PDF that opens without a password, and write pages as in 1,3-5"
             elif capability == "document.pdf.mini-zine":
                 fix = "use an unlocked PDF with 1 to 8 pages and no layers, and change the setting that the message names"

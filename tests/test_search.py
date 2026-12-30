@@ -18,8 +18,7 @@ FIRST = {
     "photo too dark": "image.enhance.low-light",
     "convert nef to png": "image.format.develop-raw",
     "develop raw photo": "image.format.develop-raw",
-    "convert heic to jpg": "image.format.open-heic",
-    "open iphone photo": "image.format.open-heic",
+    "make a crossword": "document.generate.crossword",
     "make image smaller": ("image.geometry.resize", "image.compress.optimize", "image.compress.lossy",
                            "image.web.hero-compress", "image.compress.web-budget"),
     "merge pdfs": "document.pdf.merge",
@@ -67,6 +66,8 @@ FIRST = {
     "sign a pdf": "document.sign.apply",
     "remove exif from photo": "media.metadata.strip",
     "strip location from video": "media.metadata.strip",
+    "convert heic to jpg": "image.format.open-heic",
+    "open iphone photo": "image.format.open-heic",
     "remove gps from photo": ("media.metadata.strip", "image.privacy.clean-share"),
     "lottie to mp4": "animation.render.video",
     "lottie to json": "animation.lottie.convert",
@@ -102,6 +103,10 @@ FIRST = {
     "remove color fringes": "image.restore.lens-correction",
     "make a zine": "document.pdf.mini-zine",
     "fold a pdf into a mini zine": "document.pdf.mini-zine",
+    "coloring page": "image.convert.coloring-page",
+    "make a coloring page from a photo": "image.convert.coloring-page",
+    "colouring page": "image.convert.coloring-page",
+    "photo to coloring book page": "image.convert.coloring-page",
 }
 NEAR_THE_TOP = {
     "turn a 3D model into a paper model": "3d.format.papercraft",
@@ -112,6 +117,10 @@ NEAR_THE_TOP = {
     "color fringing": "image.restore.lens-correction",
     "one page zine": "document.pdf.mini-zine",
     "8 page zine from one sheet": "document.pdf.mini-zine",
+    "turn a photo into line art": "image.convert.coloring-page",
+    "kids coloring sheet": "image.convert.coloring-page",
+    "print address labels": "document.generate.labels",
+    "name badges from a list": "document.generate.labels",
 }
 NOT_BUILT = ("translate a pdf", "convert docx to pdf")
 

@@ -24,6 +24,7 @@ selected_for:
 - audio.analyze.silence
 - audio.analyze.spectrogram
 - audio.analyze.waveform
+- audio.edit.bleep
 - audio.edit.concat
 - audio.edit.fade
 - audio.edit.pitch-shift
@@ -66,6 +67,7 @@ selected_for:
 - video.effects.fade
 - video.encode.change-frame-rate
 - video.encode.compress
+- video.encode.fit-size
 - video.encode.package-stream
 - video.format.convert
 - video.format.to-animation
