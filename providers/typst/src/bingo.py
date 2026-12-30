@@ -15,13 +15,16 @@ PAPERS = {"a4": (210, 297), "a5": (148, 210), "letter": (215.9, 279.4)}
 SHEETS = {1: (1, 1), 2: (1, 2), 4: (2, 2)}          # cards on a page: across and down
 MARGIN, GAP = 12, 10            # millimetres
 MOST_WORDS, LONGEST = 300, 60
-SAYS = {                        # the head of the caller's sheet, and who wins
-    "en": ("Call the words in this order", "Card {card} wins first, after {count} words"),
-    "ar": ("الكلمات بترتيب النداء", "البطاقة {card} تفوز أولاً بعد {count} كلمة"),
-    "de": ("In dieser Reihenfolge ausrufen", "Karte {card} gewinnt zuerst, nach {count} Begriffen"),
-    "es": ("Palabras en el orden de llamada", "El cartón {card} gana primero, tras {count} palabras"),
-    "fr": ("Mots à annoncer dans cet ordre", "La carte {card} gagne la première, après {count} mots"),
-    "ur": ("الفاظ اس ترتیب سے پکاریں", "کارڈ {card} سب سے پہلے جیتتا ہے، {count} الفاظ کے بعد"),
+SAYS = {                        # the head of the caller's sheet, who wins, and who wins together
+    "en": ("Call the words in this order", "Card {card} wins first, after {count} words", "Cards {card} win together, after {count} words"),
+    "ar": ("الكلمات بترتيب النداء", "البطاقة الفائزة أولاً: {card} (عدد الكلمات: {count})", "البطاقات الفائزة معاً: {card} (عدد الكلمات: {count})"),
+    "de": ("In dieser Reihenfolge ausrufen", "Karte {card} gewinnt zuerst, nach {count} Begriffen",
+           "Die Karten {card} gewinnen gleichzeitig, nach {count} Begriffen"),
+    "es": ("Palabras en el orden de llamada", "El cartón {card} gana primero, tras {count} palabras",
+           "Los cartones {card} ganan a la vez, tras {count} palabras"),
+    "fr": ("Mots à annoncer dans cet ordre", "La carte {card} gagne la première, après {count} mots",
+           "Les cartes {card} gagnent en même temps, après {count} mots"),
+    "ur": ("الفاظ اس ترتیب سے پکاریں", "کارڈ {card} سب سے پہلے جیتتا ہے، {count} الفاظ کے بعد", "کارڈ {card} ایک ساتھ جیتتے ہیں، {count} الفاظ کے بعد"),
 }
 # The largest letters with which the words stay inside the square, found by trying.
 FIT = """#let fit(whole, parts, width, height, largest) = context {
@@ -33,21 +36,29 @@ FIT = """#let fit(whole, parts, width, height, largest) = context {
 """
 
 
+def _clean(line):
+    """A line without what lists and spreadsheets put around the words."""
+    line = re.sub(r"^(\d+[.)]|[-*•])\s+", "", line).rstrip(",; ")
+    if re.fullmatch(r'"(?:[^"]|"")*"', line):
+        line = line[1:-1].replace('""', '"').strip()
+    return line
+
+
 def read(text):
-    """(title from a first `# ` line or None, words without blanks and repeats, how many were repeated)."""
-    title, words, seen, repeated = None, [], set(), 0
+    """(title from a first `# ` line or None, words without blanks and repeats, what was left out)."""
+    title, words, seen, repeated, passed = None, [], set(), 0, []
     for number, line in enumerate(text.splitlines(), 1):
         line = " ".join(line.strip("\ufeff\u200e\u200f \t").split())
         if re.match(r"#+\s", line):
-            title = title or line.lstrip("# ")
+            line = _clean(line.lstrip("# "))
+            if words or title:
+                passed.append(line)
+            title = title or (None if words else line)
             continue
-        line = line.rstrip(",; ")               # what spreadsheets leave behind
-        if len(line) > 1 and line[0] == line[-1] == '"':
-            line = line[1:-1].replace('""', '"').strip()
+        line = _clean(line)
         if not line:
             continue
-        if len(line) > LONGEST:
-            raise ValueError(f"line {number} has {len(line)} letters, too many for a square. Write one word or a short phrase, up to {LONGEST} letters, on each line")
+        _short(line, f"line {number}")
         same = unicodedata.normalize("NFKC", line).casefold()
         if same in seen:
             repeated += 1
@@ -56,7 +67,18 @@ def read(text):
         words.append(line)
     if len(words) > MOST_WORDS:
         raise ValueError(f"the list has {len(words)} words, more than {MOST_WORDS}")
-    return title, words, repeated
+    notes = []
+    if repeated:
+        notes.append(f"{repeated} repeated {'line was' if repeated == 1 else 'lines were'} left out")
+    if passed:
+        notes.append(f"only a first line can be the title; left out: {', '.join(passed)}")
+    return title, words, notes
+
+
+def _short(text, name):
+    if len(text) > LONGEST:
+        raise ValueError(f"{name} has {len(text)} letters, too many for a square. Write one word or a short phrase, up to {LONGEST} letters")
+    return text
 
 
 def deal(words, cards, size, free, seed):
@@ -114,8 +136,10 @@ def _quoted(text):
 
 def _fit(word, width, height, largest):
     """The words of a square. A break is allowed inside a very long word only."""
-    word = re.sub(r"(\S{14})(?=\S{4})", "\\1\u200b", word)
-    parts = [part for part in re.split("[ \u200b]", word) if part]
+    word = re.sub(r"([^\s\u3040-\u9fff]{14})(?=[^\s\u3040-\u9fff]{4})", "\\1\u200b", word)
+    # Chinese and Japanese may go on in the next line after any sign.
+    signs = any("\u3040" <= char <= "\u9fff" for char in word)
+    parts = [part for part in (word if signs else re.split("[ \u200b]", word)) if part.strip()]
     return (f"fit({_quoted(word)}, ({', '.join(map(_quoted, parts))},), {width:.2f}mm, {height:.2f}mm, {largest:.2f}mm)")
 
 
@@ -130,12 +154,14 @@ def _letters(title):
     return found
 
 
-def _card(card, number, words, size, side, title, star):
+def _card(card, number, size, side, title, star, right):
     """One card as a block of `side` millimetres across."""
     square = side / size
     head, letters = "", _letters(title)
-    joined = any(unicodedata.bidirectional(letter[0]) == "AL" for letter in letters)
-    if len(letters) == size and " " not in title and not joined:       # BINGO stands above its five columns
+    # Joined letters, signs with marks, and letters that run against the card stay together in one line.
+    loose = all(len(letter) == 1 and unicodedata.category(letter)[0] in "LNP" and unicodedata.bidirectional(letter) != "AL"
+                and (unicodedata.bidirectional(letter) == "R") == right for letter in letters)
+    if len(letters) == size and loose:                              # BINGO stands above its five columns
         cells = ", ".join(f"text(size: {square * 0.62:.2f}mm, weight: \"bold\", {_quoted(letter)})" for letter in letters)
         head = f"#grid(columns: ({f'{square:.3f}mm, ' * size}), rows: {square * 0.72:.2f}mm, align: center + horizon, {cells})\n"
     elif title:
@@ -148,15 +174,15 @@ def _card(card, number, words, size, side, title, star):
 
 
 def write(text, s, out_dir, undated, guess_language):
-    title, words, repeated = read(text)
-    title = " ".join(str(s.get("title", "")).split()) or title or "BINGO"
+    title, words, notes = read(text)
+    title = _short(" ".join(str(s.get("title", "")).split()) or title or "BINGO", "the title")
     size, seed, per_page = int(s.get("size", 5)), int(s.get("seed", 1)), int(s.get("per_page", 2))
-    star = " ".join(str(s.get("free_text", "★")).split()) or "★"
+    star = _short(" ".join(str(s.get("free_text", "★")).split()) or "★", "the text of the free square")
     cards = deal(words, int(s.get("cards", 24)), size, bool(s.get("free", True)), seed)
     order, winners, when = calling(len(words), cards, size, seed)
     language = guess_language(" ".join(words)) or "en"
     said = str(s.get("language", "auto"))
-    heading, wins = SAYS[said if said != "auto" else language if language in SAYS else "en"]
+    heading, wins, together = SAYS[said if said != "auto" else language if language in SAYS else "en"]
 
     paper = PAPERS[str(s.get("paper", "a4"))]
     across, down = SHEETS[per_page]
@@ -169,14 +195,14 @@ def write(text, s, out_dir, undated, guess_language):
     source = [undated, FIT, f'#set page(width: {paper[0]:g}mm, height: {paper[1]:g}mm, margin: {MARGIN}mm)\n',
               f'#set text(lang: "{language}", hyphenate: false, fallback: true)\n']
     source += [f"#let w{number} = {_fit(word, square * 0.9, square * 0.84, square * 0.23)}\n" for number, word in enumerate(words)]
-    drawn = [_card(card, number, words, size, side, title, star) for number, card in enumerate(cards, 1)]
+    drawn = [_card(card, number, size, side, title, star, language in ("ar", "fa", "he", "ur")) for number, card in enumerate(cards, 1)]
     pages = [f"#align(center + horizon, grid(columns: {across}, column-gutter: {GAP}mm, row-gutter: {GAP}mm, {', '.join(drawn[at:at + per_page])}))\n"
              for at in range(0, len(drawn), per_page)]
     upright = f"#set page(width: {min(paper):g}mm, height: {max(paper):g}mm, margin: 15mm)\n"
     if bool(s.get("caller", True)):
         rows = ", ".join(f"[#box(width: 3.4mm, height: 3.4mm, stroke: 0.6pt) #h(1mm) *{turn}* #h(1mm) #{_quoted(words[word])}]"
                          for turn, word in enumerate(order, 1))
-        told = wins.format(card=", ".join(map(str, winners)), count=when)
+        told = (wins if len(winners) == 1 else together).format(card=", ".join(map(str, winners)), count=when)
         pages.append(f"{upright}#set text(size: 12pt)\n#align(center)[#text(size: 1.5em, weight: \"bold\", {_quoted(title)})\n\n#text(weight: \"bold\", {_quoted(heading)})\n\n"
                      f"#{_quoted(told)}]\n#v(4mm)\n#columns(2, for row in ({rows},) {{ block(below: 2.6mm, breakable: false, par(hanging-indent: 9mm, row)) }})\n")
     if bool(s.get("slips", False)):
@@ -194,6 +220,8 @@ def write(text, s, out_dir, undated, guess_language):
     with open(out, "wb") as f:
         f.write(made)
     props = {"cards": len(cards), "words": len(words), "first_winner": winners[0] if len(winners) == 1 else None, "calls_to_win": when, "bytes": len(made)}
-    if repeated:
-        props["warnings"] = [f"{repeated} words were in the list more than once and were used once"]
+    if len(winners) > 1:
+        notes.append(f"{len(winners)} cards have the first full line together. Make fewer cards, or add words")
+    if notes:
+        props["warnings"] = notes
     return {"document": {"path": out, "format": "pdf", "props": props}}

@@ -86,6 +86,18 @@ class BingoTests(unittest.TestCase):
                 self.assertEqual((props["first_winner"], props["calls_to_win"]), (ends.index(min(ends)) + 1, min(ends)))
                 self.assertIn(f"Card {props['first_winner']} wins first, after {min(ends)} words", source)
 
+    def test_cards_that_win_together_are_named(self):
+        made, order, source, props = self.pages(WORDS[:8], size=3, cards=200)
+        ends = self.play(made, order)
+        first = [str(number) for number, end in enumerate(ends, 1) if end == min(ends)]
+        self.assertGreater(len(first), 1)
+        self.assertIn(f"Cards {', '.join(first)} win together, after {min(ends)} words", source)
+        self.assertIsNone(props["first_winner"])
+        self.assertIn(f"{len(first)} cards have the first", props["warnings"][0])
+        for texts in bingo.SAYS.values():
+            for text in texts[1:]:
+                self.assertEqual(sorted(re.findall(r"{(\w+)}", text)), ["card", "count"])
+
     def test_cards_are_whole_and_different(self):
         for size, count, free in ((5, 40, True), (5, 25, False), (5, 24, True), (4, 16, True), (3, 8, True), (3, 9, False)):
             with self.subTest(size=size, free=free):
@@ -115,14 +127,23 @@ class BingoTests(unittest.TestCase):
         self.assertEqual(above(["# Animals"], title="Zoo day")[1][1], "Zoo day")
         self.assertEqual(above(size=4)[1][1], "BINGO")
         self.assertEqual(above(title="پھل", size=3)[1][1], "پھل")          # joined letters stay together
+        self.assertEqual(above(title="हिन्दी", size=3)[1][1], "हिन्दी")
+        urdu = self.pages(URDU, size=3)[2]
+        self.assertIn('fit("BINGO"', self.pages([*URDU, *(word + "ا" for word in URDU)])[2])      # not from right to left
+        self.assertNotIn('weight: "bold", "B"', urdu)
+        hebrew = [f"שלום{number}" for number in range(30)]
+        self.assertEqual(re.findall(r'weight: "bold", "(.)"\)', self.pages(hebrew, title="בינגו", cards=1)[2]), list("בינגו"))
 
     def test_reading_lists(self):
-        title, words, repeated = bingo.read('\ufeff# Food\r\nRice \r\n\r\nrice\r\n"Fish, fried",\r\nTea,,\r\n,,\r\n#1 cake\r\n"say ""hi"""\r\n   green   tea\r\n')
-        self.assertEqual((title, words, repeated), ("Food", ["Rice", "Fish, fried", "Tea", "#1 cake", 'say "hi"', "green tea"], 1))
+        title, words, notes = bingo.read('\ufeff# Food\r\nRice \r\n\r\nrice\r\n"Fish, fried",\r\nTea,,\r\n,,\r\n#1 cake\r\n"say ""hi"""\r\n   green   tea\r\n')
+        self.assertEqual((title, words, notes), ("Food", ["Rice", "Fish, fried", "Tea", "#1 cake", 'say "hi"', "green tea"], ["1 repeated line was left out"]))
+        self.assertEqual(bingo.read('# "Pets",\n1. cat\n- dog\n"cat" and "dog"\n# More\n10 cows\n')[:2], ("Pets", ["cat", "dog", '"cat" and "dog"', "10 cows"]))
+        self.assertIn("left out: More", bingo.read("cat\n# More\ndog")[2][0])
+        self.assertIsNone(bingo.read("cat\n# More\ndog")[0])
         text = "\n".join(WORDS)
         for data in (text.encode("utf-16"), text.replace("\n", "\r").encode(), text.replace("\n", ";\r\n").encode("utf-8-sig")):
             self.assertEqual(self.call(data)["words"], 40)
-        self.assertIn("1 words were in the list", self.call([*WORDS, "WORD3"])["warnings"][0])
+        self.assertIn("1 repeated line", self.call([*WORDS, "WORD3"])["warnings"][0])
 
     def test_right_to_left(self):
         source = self.pages(URDU, size=4)[2]
@@ -161,6 +182,8 @@ class BingoTests(unittest.TestCase):
         for words, wanted in ((WORDS[:23], "needs 24"), ([], "0 different words"), (["x" * 61], "line 1"), ([f"w{n}" for n in range(301)], "more than 300")):
             with self.subTest(wanted=wanted):
                 self.assertIn(wanted, self.call(words))
+        self.assertIn("the title has 61", self.call(WORDS, title="t" * 61))
+        self.assertIn("free square has 61", self.call(WORDS, free_text="t" * 61))
 
 
 if __name__ == "__main__":
