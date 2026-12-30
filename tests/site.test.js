@@ -49,6 +49,7 @@ test("common tasks find the intended utility", () => {
     "trim video": "video.timeline.trim",
     "remove noise from audio": "audio.restore.denoise",
     "make my podcast louder": "audio.podcast.clean-and-loud",
+    "make a voice sound like the same room": "audio.mix.match-room",
     "make a song shorter": "audio.edit.fit-length",
     "bleep swear words": "audio.edit.bleep",
     "remove background": "image.background.remove",

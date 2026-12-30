@@ -2030,5 +2030,117 @@ from test_glyph_sheet import GlyphSheetTests  # noqa: E402, F401
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_edit_metrics import FontMetricsTests  # noqa: E402,F401
 
+class OffsetTests(unittest.TestCase):
+    page = 'viewBox="0 0 100 100" width="100" height="100"'
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def run_on(self, *drawings, **settings):
+        """The painted parts of the result as (outline, attributes), bottom to top, and the facts about it."""
+        inputs = {}
+        for port, body in zip(("vector", "other"), drawings):
+            path = os.path.join(self.tmp, port + ".svg")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(f'<svg xmlns="http://www.w3.org/2000/svg" {self.page}>{body}</svg>')
+            inputs[port] = {"path": path}
+        line = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+            "capability": "vector.path.offset@1", "settings": settings, "inputs": inputs, "output_dir": self.tmp}}) + "\n"
+        reply = json.loads(subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER], input=line, capture_output=True,
+                                          text=True, encoding="utf-8").stdout)
+        if "error" in reply:
+            return reply["error"]["message"], None
+        out = reply["result"]["outputs"]["vector"]
+        self.root = ET.parse(out["path"]).getroot()
+        parts = []
+        for element in self.root.iter("{http://www.w3.org/2000/svg}path"):
+            path = pathops.Path()
+            parse_path(element.get("d"), path.getPen(glyphSet=None))
+            parts.append((path, element.attrib))
+        return parts, out["props"]
+
+    def test_a_border_has_the_exact_width(self):
+        circle, square = '<circle cx="50" cy="50" r="30"/>', '<rect x="30" y="30" width="40" height="40"/>'
+        for drawing, settings, area in (
+                (circle, {"distance": 5}, math.pi * 35 ** 2), (circle, {"distance": -5}, math.pi * 25 ** 2),
+                (square, {"distance": 5, "corners": "miter"}, 50 ** 2),
+                (square, {"distance": 5}, 40 ** 2 + 4 * 40 * 5 + math.pi * 25),
+                (square, {"distance": 5, "corners": "bevel"}, 50 ** 2 - 4 * 25 / 2)):
+            with self.subTest(drawing=drawing, settings=settings):
+                ((shape, look),), _ = self.run_on(drawing, keep_drawing=False, **settings)
+                self.assertAlmostEqual(abs(shape.area), area, delta=area * 0.003)
+                self.assertEqual(look["fill"], "#ffffff")
+
+    def test_the_border_is_behind_everything_visible(self):
+        drawing = ('<circle cx="30" cy="50" r="15" fill="none" stroke="#c00" stroke-width="6"/><path d="M60 50H95" stroke="#00c" '
+                   'stroke-width="4"/>')
+        parts, props = self.run_on(drawing, distance=4)
+        border = parts[0][0]
+        self.assertEqual((parts[0][1]["id"], len(parts), props["shapes"]), ("outline", 3, 1))
+        for x, y, inside in ((30, 50, True), (9, 50, True), (7, 50, False), (70, 55, True), (70, 57, False), (54, 50, False)):
+            self.assertEqual(border.contains((x, y)), inside, (x, y))
+        ring, _ = self.run_on(drawing, distance=4, fill_holes=False)
+        self.assertFalse(ring[0][0].contains((30, 50)))
+        self.assertEqual(len(list(self.run_on(drawing, distance=9)[0][0][0].contours)), 1)        # the two borders have joined
+
+    def test_the_page_grows_and_a_cut_line_is_only_a_line(self):
+        parts, props = self.run_on('<rect width="100" height="100"/>', distance=10, show="line", color="#f0f", keep_drawing=False)
+        self.assertEqual((self.root.get("viewBox"), props["width"]), ("-10.25 -10.25 120.5 120.5", 120.5))
+        self.assertEqual({key: value for key, value in parts[0][1].items() if key != "d"},
+                         {"id": "outline", "fill": "none", "stroke": "#f0f", "stroke-width": "0.5", "stroke-linejoin": "round"})
+        self.run_on('<rect x="40" y="40" width="9" height="9"/>', distance=3)
+        self.assertEqual(self.root.get("viewBox"), "0 0 100 100")
+
+    def test_the_line_is_inside_the_page_with_all_of_its_width(self):
+        square = '<rect width="100" height="100"/>'
+        for settings, box in (({"distance": 3}, "-5 -5 110 110"), ({"distance": 3, "corners": "miter"}, "-5 -5 110 110"),
+                              ({"distance": -1}, "-1 -1 102 102"), ({"distance": -10}, "0 0 100 100")):
+            with self.subTest(settings=settings):
+                self.run_on(square, show="line", line_width=4, **settings)
+                self.assertEqual(self.root.get("viewBox"), box)
+        # The tip of a pointed corner reaches farther than half of the line.
+        self.run_on('<path d="M0 0H100L50 100Z"/>', distance=1, show="line", line_width=6, corners="miter", keep_drawing=False)
+        bottom = sum(float(n) for n in self.root.get("viewBox").split()[1::2])
+        self.assertAlmostEqual(bottom, 100 + (1 + 3) * math.hypot(1, 2), delta=0.05)
+
+    def test_units_and_the_printed_size_stay_when_the_page_has_a_size_of_its_own(self):
+        """100 units on 50 mm: 6 units are 3 mm on paper, whatever the page is measured in."""
+        pixel = 25.4 / 96
+        for page, paper in (('viewBox="0 0 100 100" width="50mm" height="50mm"', 50), ('viewBox="0 0 100 100" width="2in" height="2in"', 50.8),
+                            ('viewBox="0 0 100 100" width="400" height="400"', 400 * pixel), ('viewBox="0 0 100 100"', 100 * pixel)):
+            with self.subTest(page=page):
+                self.page = page
+                parts, props = self.run_on('<rect width="100" height="100" fill="#c00"/>', distance=6)
+                self.assertEqual(self.root.get("viewBox"), "-6 -6 112 112")
+                self.assertAlmostEqual(float(self.root.get("width")) * pixel, paper * 1.12, delta=0.01)
+                self.assertAlmostEqual(props["width"], float(self.root.get("width")), delta=0.001)
+                self.assertAlmostEqual(parts[0][0].bounds[2], 106, delta=0.05)
+                # The drawing inside is as large as before.
+                zoom = 1.0
+                for group in self.root.find("*[@id='drawing']").iter("{http://www.w3.org/2000/svg}g"):
+                    numbers = [float(n) for n in re.findall(r"[-.\de]+", group.get("transform", "1").partition("(")[2])] or [1.0]
+                    zoom *= numbers[0]
+                self.assertAlmostEqual(parts[1][0].bounds[2] * zoom, 100, delta=0.01)
+        self.page = 'viewBox="0 0 100 100" width="50mm" height="50mm"'
+        self.run_on('<rect width="100" height="100"/>', distance=3, show="line", line_width=4)
+        self.assertEqual(self.root.get("viewBox"), "-5 -5 110 110")
+        self.assertAlmostEqual(float(self.root.get("width")) * pixel, 55, delta=0.01)
+        self.page = 'viewBox="0 0 200 100" width="100" height="100"'                 # fitted into the page
+        shape = self.run_on('<rect width="200" height="100"/>', distance=10, keep_drawing=False)[0][0][0]
+        self.assertAlmostEqual(shape.bounds[2] - shape.bounds[0], 220, delta=0.1)
+
+    def test_each_shape_keeps_its_colour_and_thin_ones_vanish(self):
+        drawing = ('<rect x="10" y="10" width="20" height="20" fill="#c00" fill-opacity="0.5"/><circle cx="70" cy="70" r="10" fill="#00c"/>'
+                   '<path d="M10 90H90" stroke="#0c0" stroke-width="2"/>')
+        parts, props = self.run_on(drawing, apply="each-shape", distance=-2)
+        self.assertEqual([look["fill"] for _, look in parts], ["#cc0000", "#0000cc"])
+        self.assertEqual((props["vanished"], parts[0][1]["fill-opacity"]), (1, "0.5"))
+        self.assertAlmostEqual(abs(parts[0][0].area), 16 ** 2, delta=1)
+        self.assertEqual(len(self.run_on(drawing, apply="each-shape", distance=2)[0]), 3)
+        self.assertIn("nothing is left", self.run_on('<path d="M10 90H90" stroke="red" stroke-width="2"/>', distance=-3)[0])
+        self.assertIn("distance is 0", self.run_on(drawing, distance=0)[0])
+
+
 if __name__ == "__main__":
     unittest.main()

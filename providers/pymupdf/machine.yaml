@@ -32,6 +32,7 @@ bindings:
   - document.pdf.compare@1
   - document.compare.text@1
   - document.pdf.preflight@1
+  - document.pdf.print-marks@1
   - document.pdf.booklet@1
   - document.pdf.trim-margins@1
   - document.pdf.impose@1
