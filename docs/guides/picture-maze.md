@@ -15,9 +15,10 @@ always one way in, one way out, and exactly one way between them.
 
 - **Picture:** a logo, silhouette or drawing on a see-through or plain background
   works best. To make a maze of a person or a pet in a photo, take the background
-  away first with `image.background.remove`.
+  away first with `image.background.remove`. The outline of a drawing must be closed.
 - **For whom:** 12 to 15 squares suit small children, 30 most people, and 60 or
-  more take patience. `difficulty` decides how far a wrong turn leads.
+  more take patience. `difficulty` decides how long and winding
+  the way through is.
 - **Fine parts:** ears, tails and thin letters need more `squares`. Parts that do
   not touch the rest are left out, and the result says so.
 - **Rings and letters such as O:** on a plain background, set `holes` to `true`

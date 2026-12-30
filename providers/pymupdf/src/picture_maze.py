@@ -15,9 +15,10 @@ MM = 72 / 25.4
 PAPERS = {"a4": (210, 297), "a5": (148, 210), "letter": (215.9, 279.4)}
 MARGIN = 12                     # millimetres
 LARGEST = 12                    # millimetres for one square
-# How often a new passage begins at the end of the last one. Long passages lead astray for longer.
+# How often a new passage begins at the end of the last one. The more often, the longer the way through.
 WINDING = {"easy": 0.45, "medium": 0.85, "hard": 0.98}
 SIDES = {"up": (-1, 0), "right": (0, 1), "down": (1, 0), "left": (0, -1)}
+ALIKE = 40                      # colours this close are the same background
 LOOK = 480                      # pixels on the long side that the outline is found in
 RED = (0.85, 0.1, 0.1)
 
@@ -29,7 +30,10 @@ def _opened(path):
         # A phone photo (MPO) may hold a preview or a depth map as a second picture.
         if source.format != "MPO" and getattr(source, "n_frames", 1) > 1:
             raise ValueError("this file has several frames or pages. Save the one for the maze as its own picture")
+        source.draft("RGB", (2 * LOOK, 2 * LOOK))                        # a large JPEG need not be read in full
         picture = ImageOps.exif_transpose(source)
+    if picture.mode in ("RGB", "RGBA", "L") and max(picture.size) >= 4 * LOOK:
+        picture = picture.reduce(max(picture.size) // (2 * LOOK))
     if picture.mode.startswith("I;16"):         # convert() would clip 16-bit grays to white
         picture = picture.convert("I").point(lambda value: (value + 128) / 257).convert("L")
     elif picture.mode in ("I", "F"):
@@ -37,57 +41,109 @@ def _opened(path):
     return picture.convert("RGBA")
 
 
+def _background(pixels, corners, border):
+    """The colour of a plain background, or None if the edges of the picture have no even colour."""
+    def around(color):
+        return [pixels[at] for at in border if math.dist(pixels[at], color) <= ALIKE]
+
+    def middle(colors):
+        return tuple(sum(values) / len(colors) for values in zip(*colors))
+    # A person who is cut off at the bottom covers much of the edge, but seldom the upper corners.
+    left, right = corners
+    if math.dist(left, right) <= ALIKE / 2:
+        color = middle([left, right])
+        found = around(color)
+        if len(found) >= 0.2 * len(border) and sum(math.dist(pixel, color) for pixel in found) <= 6 * len(found):
+            return color
+    main = collections.Counter(tuple(value // 16 for value in pixels[at]) for at in border).most_common(1)[0][0]
+    color = middle([pixels[at] for at in border if tuple(value // 16 for value in pixels[at]) == main])
+    return color if len(around(color)) >= 0.6 * len(border) else None
+
+
 def _outside(picture, holes):
-    """The pixels of an even background as a set of places, or None if the edges of the picture have no even colour."""
+    """A mask of the shape on its plain background, or None if there is no such background."""
     wide, high = picture.size
     pixels = list(picture.convert("RGB").get_flattened_data())
     border = [*range(wide), *range(wide * (high - 1), wide * high), *range(0, wide * high, wide), *range(wide - 1, wide * high, wide)]
-    main = collections.Counter(tuple(value // 16 for value in pixels[at]) for at in border).most_common(1)[0][0]
-    like = [pixels[at] for at in border if tuple(value // 16 for value in pixels[at]) == main]
-    color = tuple(sum(values) / len(like) for values in zip(*like))
-    alike = [math.dist(pixel, color) <= 40 for pixel in pixels]
-    if sum(alike[at] for at in border) < 0.6 * len(border):
+    color = _background(pixels, (pixels[0], pixels[wide - 1]), border)
+    if color is None:
         return None
-    if holes:
-        return {at for at, same in enumerate(alike) if same}
-    found, todo = set(), [at for at in border if alike[at]]
+    alike = bytearray(math.dist(pixel, color) <= ALIKE for pixel in pixels)
+    gone = alike if holes else _filled(alike, wide, [at for at in border if alike[at]])
+    # Where a background ends, the colour jumps. A sky only fades into the next colour, and belongs to the picture.
+    edge = [math.dist(pixels[at], pixels[near]) for at in range(len(pixels) - wide) for near in (at + 1, at + wide)
+            if gone[at] != gone[near] and (near != at + 1 or near % wide)]
+    if sum(jump >= 6 for jump in edge) < 0.6 * len(edge) or not edge:
+        return None
+    mask = Image.new("L", picture.size)
+    mask.putdata([0 if out else 255 for out in gone])
+    return mask
+
+
+def _filled(free, wide, todo):
+    """Which of the `free` pixels can be reached from those in `todo`, side by side."""
+    found = bytearray(len(free))
     while todo:
         at = todo.pop()
-        if at in found or not alike[at]:
+        if found[at] or not free[at]:
             continue
-        found.add(at)
+        found[at] = 1
         column = at % wide
-        todo += [near for near, there in ((at - wide, at >= wide), (at + wide, at + wide < wide * high),
-                                          (at - 1, column), (at + 1, column < wide - 1)) if there]
+        if at >= wide:
+            todo.append(at - wide)
+        if at + wide < len(free):
+            todo.append(at + wide)
+        if column:
+            todo.append(at - 1)
+        if column < wide - 1:
+            todo.append(at + 1)
     return found
 
 
+def _main_part(mask):
+    """The largest part of the mask that hangs together, and how much of the whole is lost. Dust must not shrink the maze."""
+    free = bytearray(value >= 128 for value in mask.get_flattened_data())
+    whole, best, most = sum(free), None, 0
+    while most < sum(free):
+        part = _filled(free, mask.width, [free.index(1)])
+        if sum(part) > most:
+            best, most = part, sum(part)
+        free = bytearray(there and not taken for there, taken in zip(free, part))
+    kept = Image.new("L", mask.size)
+    kept.putdata([255 * there for there in best])
+    return kept, 1 - most / whole
+
+
 def _shape(picture, s):
-    """The squares of the shape as a set of (row, column), and the colour of each square."""
+    """The squares of the shape as {(row, column): colour}, the lost share of it, and what to tell the reader."""
     picture.thumbnail((LOOK, LOOK), Image.Resampling.BOX, reducing_gap=None)
     alpha = picture.getchannel("A")
-    kind = str(s.get("shape", "auto"))
-    inside = Image.new("L", picture.size, 255)
-    if kind == "auto" and alpha.getextrema()[0] < 128:
-        inside = alpha.point(lambda value: 255 if value >= 128 else 0)
-        if not inside.getbbox():
-            raise ValueError("the whole picture is see-through, so it has no shape for a maze")
-    elif kind == "auto":
-        outside = _outside(picture, bool(s.get("holes", False)))
-        if outside is not None and len(outside) < inside.width * inside.height:
-            inside.putdata([0 if at in outside else 255 for at in range(inside.width * inside.height)])
-    box = inside.getbbox()
-    inside, picture = inside.crop(box), picture.crop(box)
-    across = int(s.get("squares", 30))
-    longest = max(inside.size)
-    wide, high = (max(1, round(side * across / longest)) for side in inside.size)
+    solid = alpha.getextrema()[1]
+    if not solid:
+        raise ValueError("the whole picture is see-through, so it has no shape for a maze")
+    white = Image.alpha_composite(Image.new("RGBA", picture.size, "white"), picture)
+    see_through = alpha.point(lambda value: 255 if value >= min(128, solid / 2) else 0)
+    left_out = sum(value == 0 for value in see_through.get_flattened_data()) / (picture.width * picture.height)
+    mask, note = Image.new("L", picture.size, 255), None
+    if str(s.get("shape", "auto")) == "auto":
+        # The round corners of a screenshot are see-through too, but they are not what it shows.
+        found = _outside(white, bool(s.get("holes", False))) if left_out < 0.05 else None
+        if found is None and left_out:
+            found = see_through
+        if found is None:
+            note = "no plain background was found, so the maze fills the whole picture. For a maze in the shape of something, take the background away first"
+        else:
+            mask = found
+    mask, lost = _main_part(mask)
+    box = mask.getbbox()
+    mask, white = mask.crop(box), white.crop(box)
+    across, longest = int(s.get("squares", 30)), max(mask.size)
+    wide, high = (max(1, round(side * across / longest)) for side in mask.size)
     # Every square is measured over the same number of whole pixels.
-    enlarged = inside.resize((wide * 8, high * 8), Image.Resampling.BOX)
-    share = list(enlarged.resize((wide, high), Image.Resampling.BOX).get_flattened_data())
-    colors = list(Image.alpha_composite(Image.new("RGBA", picture.size, "white"), picture).convert("RGB")
-                  .resize((wide, high), Image.Resampling.BOX).get_flattened_data())
-    squares = {divmod(at, wide) for at, value in enumerate(share) if value >= 128}
-    return squares, {divmod(at, wide): color for at, color in enumerate(colors)}
+    share = list(mask.resize((wide * 8, high * 8), Image.Resampling.BOX).resize((wide, high), Image.Resampling.BOX).get_flattened_data())
+    white.putalpha(mask)                        # so that a square at the rim takes no colour from the background
+    colors = list(white.convert("RGBa").resize((wide, high), Image.Resampling.BOX).convert("RGBA").convert("RGB").get_flattened_data())
+    return {divmod(at, wide): colors[at] for at, value in enumerate(share) if value >= 128}, lost, note
 
 
 def _near(square):
@@ -159,21 +215,27 @@ def _doors(squares):
 
 
 def maze(squares, seed, difficulty):
-    """(links, way in, way out, solution): the doors are as far apart as they can be."""
+    """(links, way in, way out, solution)."""
     links = _carved(squares, random.Random(f"{seed}/{difficulty}"), WINDING[difficulty])
     doors = _doors(squares)
-    first = min(doors)
-    for _ in range(2):          # in a tree, the farthest from anywhere is one end of the longest way
-        far, before = _way(links, first)
-        last = max(sorted(doors), key=far.get)
-        first, start = last, first
-    path = [last]
+    height, width = (max(values) - min(values) + 1 for values in zip(*squares))
+    least, best = max(height, width) / 2, None
+    for start in sorted(doors):
+        far, before = _way(links, start)
+        for end in sorted(doors):
+            if end <= start:
+                continue
+            apart = math.dist(start, end)
+            # A long way through, between two doors that are not side by side on the paper either.
+            value = (apart >= least, far[end] if apart >= least else apart)
+            if best is None or value > best[0]:
+                best = value, start, end, before
+    _, start, end, before = best                # the start is the upper one
+    path = [end]
     while before[path[-1]] is not None:
         path.append(before[path[-1]])
-    if path[-1] > path[0]:      # begin at the top
-        path.reverse()
     path.reverse()
-    return links, (path[0], doors[path[0]]), (path[-1], doors[path[-1]]), path
+    return links, (start, doors[start]), (end, doors[end]), path
 
 
 def walls(squares, links, openings):
@@ -269,15 +331,18 @@ def _page(doc, paper, size, lines, arrows, tint, solution):
 
 
 def write(path, s, out_dir):
-    found, colors = _shape(_opened(path), s)
-    squares = _largest(found)
+    colors, lost, note = _shape(_opened(path), s)
+    squares = _largest(colors)
     if len(squares) < 20:
-        raise ValueError(f"the shape covers only {len(squares)} squares, too few for a maze. Use more squares, or a picture with a wider shape")
+        raise ValueError(f"the shape covers only {len(squares)} squares, too few for a maze. "
+                         + ("Turn holes off, or use" if s.get("holes", False) else "Use") + " more squares, or a picture with a wider shape. The outline of a drawing must be closed")
     top, left = min(row for row, _ in squares), min(column for _, column in squares)
     tint = {(row - top, column - left): _pale(colors[row, column]) for row, column in squares} if s.get("tint", False) else {}
     squares = {(row - top, column - left) for row, column in squares}
     size = max(column for _, column in squares) + 1, max(row for row, _ in squares) + 1
     links, start, end, path_ = maze(squares, int(s.get("seed", 1)), str(s.get("difficulty", "medium")))
+    if len(path_) > 0.9 * len(squares):
+        raise ValueError("the shape is so narrow that the maze would be one straight way. Use more squares, or a picture with a wider shape")
     lines = walls(squares, links, (start, end))
     arrows = [_arrow(start, True, max(size) > 34), _arrow(end, False, max(size) > 34)]
     solution = _path_ends(path_, start, end)
@@ -293,9 +358,12 @@ def write(path, s, out_dir):
     doc.save(files["document"], garbage=4, deflate=True, no_new_id=True)
     doc.close()
     props = {"pages": pages, "squares": len(squares), "steps": len(path_), "square_mm": round(millimetres, 1)}
-    lost = len(found) - len(squares)
-    if lost > 0.03 * len(found):
-        props["warnings"] = [f"{100 * lost / len(found):.0f}% of the shape is not joined to the largest part and was left out"]
+    lost = 1 - (1 - lost) * len(squares) / len(colors)
+    warnings = [note] if note else []
+    if lost > 0.03:
+        warnings.append(f"{100 * lost:.0f}% of the shape is not joined to the largest part and was left out")
+    if warnings:
+        props["warnings"] = warnings
     view = {"width": (size[0] + 2) * 24, "height": (size[1] + 2) * 24}
     return {"document": {"path": files["document"], "format": "pdf", "props": props},
             "drawing": {"path": files["drawing"], "format": "svg", "props": view},
