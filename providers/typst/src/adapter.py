@@ -163,6 +163,13 @@ def flipbook(inp, s, out_dir):
     return leaves.write(inp, s, out_dir, UNDATED)
 
 
+def fill_design(inputs, s, out_dir):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import fill_design as cards
+    return cards.write(inputs["template"]["path"], _read_text(inputs["list"]["path"]),
+                       (inputs.get("photos") or {}).get("path"), s, out_dir)
+
+
 def crossword(inp, s, out_dir):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import crossword as puzzles
@@ -179,6 +186,8 @@ def invoke(params):
     cap = params["capability"].split("@")[0]
     if cap == "document.generate.flipbook":
         return {"outputs": flipbook(params["inputs"]["frames"]["path"], params.get("settings") or {}, params["output_dir"])}
+    if cap == "design.template.render":
+        return {"outputs": fill_design(params["inputs"], params.get("settings") or {}, params["output_dir"])}
     if cap == "document.generate.crossword":
         return {"outputs": crossword(params["inputs"]["words"]["path"], params.get("settings") or {}, params["output_dir"])}
     if cap not in HANDLERS:

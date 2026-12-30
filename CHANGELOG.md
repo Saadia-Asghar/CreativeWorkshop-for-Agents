@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `document.convert.html-to-pdf` refuses PDF, Word, RTF and Markdown files and says what to do. It used to print their file code or markup as the text of a new PDF.
 - Titles behind people keep the exact colours of full-range video. Blues became slightly weaker before.
 - Compressing, converting, trimming, resizing and other changes to the picture of a video keep all its sound tracks and subtitles. Tools that leave one out now say so.
 - Setup works from PowerShell 7 on Windows.

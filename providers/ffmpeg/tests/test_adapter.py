@@ -29,6 +29,7 @@ from test_bleep import BleepTests, BleepTimeTests, BleepWordTests  # noqa: E402,
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_animatic import AnimaticFilmTests, AnimaticPlanTests  # noqa: E402,F401
 from test_mono_compatibility import MonoCompatibilityTests  # noqa: E402,F401
 import areas  # noqa: E402
 import camera  # noqa: E402
@@ -41,6 +42,8 @@ import frame_screen  # noqa: E402
 import fit_size  # noqa: E402
 import edit_blueprint as edits  # noqa: E402
 import subtitle_sync  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_subtitle_readable import SubtitleReadableTests  # noqa: E402,F401
 
 ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "adapter.py")
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()

@@ -45,6 +45,7 @@ test("common tasks find the intended utility", () => {
     "svg to png": "vector.render.raster",
     "png to jpg": "image.format.convert",
     "extract text from PDF": "document.extract.text",
+    "turn a storyboard into a timed animatic": "video.generate.animatic",
     "trim video": "video.timeline.trim",
     "remove noise from audio": "audio.restore.denoise",
     "make my podcast louder": "audio.podcast.clean-and-loud",

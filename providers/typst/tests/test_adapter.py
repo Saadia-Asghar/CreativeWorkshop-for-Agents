@@ -1,4 +1,6 @@
 """Provider tests for Typst adapter."""
+import base64
+import io
 import json
 import os
 import re
@@ -13,6 +15,7 @@ import zlib
 from unittest import mock
 
 import typst
+from PIL import Image, ImageCms
 
 ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "adapter.py")
 sys.path.insert(0, os.path.dirname(ADAPTER))
@@ -567,6 +570,398 @@ class FlipbookTests(unittest.TestCase):
             for n in range(3):
                 archive.writestr(f"{n}.png", self.png(n, 2, 12))
         return self.run_it({})
+
+
+class FillDesignTests(unittest.TestCase):
+    """The pages are drawn and looked at. They are 200 x 100 pixels."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def fill(self, inside, rows, photos=None, head='width="200" height="100"', **settings):
+        """({name: picture or bytes}, props), or the error message. `rows` is a CSV, as text or bytes."""
+        inputs = {}
+        design = f'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" {head}>{inside}</svg>'
+        for port, name, data in (("template", "design.svg", design), ("list", "list.csv", rows)):
+            path = os.path.join(self.tmp, name)
+            with open(path, "wb") as f:
+                f.write(data if isinstance(data, bytes) else data.encode())
+            inputs[port] = {"path": path}
+        if photos is not None:
+            inputs["photos"] = {"path": os.path.join(self.tmp, "photos.zip")}
+            with zipfile.ZipFile(inputs["photos"]["path"], "w") as archive:
+                for name, picture in photos.items():
+                    archive.writestr(name, picture if isinstance(picture, bytes) else self.saved(picture))
+        request = {"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+            "capability": "design.template.render@1", "settings": settings, "inputs": inputs, "output_dir": self.tmp}}
+        reply = json.loads(subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER], input=json.dumps(request) + "\n",
+                                          capture_output=True, text=True, encoding="utf-8").stdout)
+        if "error" in reply:
+            return reply["error"]["message"]
+        made = reply["result"]["outputs"]["archive"]
+        with zipfile.ZipFile(made["path"]) as archive:
+            files = {name: archive.read(name) for name in archive.namelist()}
+        return {name: Image.open(io.BytesIO(data)).convert("RGB") if name.endswith("png") else data
+                for name, data in files.items()}, made["props"]
+
+    @staticmethod
+    def saved(picture, kind="PNG", **options):
+        data = io.BytesIO()
+        picture.save(data, kind, **options)
+        return data.getvalue()
+
+    @staticmethod
+    def ink(picture):
+        """The box around everything that is not white."""
+        return picture.convert("L").point(lambda value: 255 * (value < 200)).getbbox()
+
+    def near(self, found, wanted, delta=12):
+        self.assertLessEqual(max(abs(a - b) for a, b in zip(found, wanted)), delta, (found, wanted))
+
+    def test_every_row_makes_a_picture_and_a_page(self):
+        text = '<text x="10" y="50" font-size="20">Hello {First Name}!</text>'
+        files, props = self.fill(text, "first name;town\nMia;Rome\nZoë & <b>;\n\n;;\n")
+        self.assertEqual(list(files), ["Mia.png", "Zoë-b.png", "all.pdf"])
+        self.assertEqual((props["cards"], props["width"], props["height"], props["texts_made_smaller"]), (2, 200, 100, 0))
+        self.assertEqual(files["Mia.png"].size, (200, 100))
+        self.assertNotEqual(files["Mia.png"].tobytes(), files["Zoë-b.png"].tobytes())
+        self.assertEqual(len(re.findall(rb"/Type\s*/Page\b", files["all.pdf"])), 2)
+        # the same words set directly give the same picture
+        same, _ = self.fill(text.replace("{First Name}", "Mia") + '<text x="-99">{first name}</text>', "first name\nMia")
+        self.assertEqual(same["Mia.png"].tobytes(), files["Mia.png"].tobytes())
+
+    def test_lists_from_different_spreadsheets(self):
+        text = '<rect width="{size}" height="100" fill="{colour}"/><text y="-50">{name}</text>'
+        for rows in ("\ufeffname,size,colour\r\na,50,red\r\n",
+                     "name\tsize\tcolour\na\t50\tred".encode("utf-16"), 'name,size,colour,,\na,50,"red",,'):
+            with self.subTest(rows=rows):
+                picture = self.fill(text, rows)[0]["a.png"]
+                self.near(picture.getpixel((40, 50)), (255, 0, 0))
+                self.assertEqual(picture.getpixel((60, 50)), (255, 255, 255))
+
+    def test_a_field_cut_into_pieces_by_a_design_program(self):
+        whole, _ = self.fill('<text x="10" y="50" font-size="20">Hi Mia Li!</text><text x="-99">{n}</text>', "n\nMia Li")
+        for text in ('<text x="10" y="50" font-size="20">Hi {<tspan>n</tspan>}!</text>',
+                     '<text font-size="20"><tspan x="10 20 30 40 50" y="50">Hi {n}!</tspan></text>',
+                     '<text x="10" y="50" font-size="20" textLength="40">Hi <tspan dx="0 1 2">{n</tspan>}!</text>',
+                     '<text x="10" y="50" font-size="20"><title>{other}</title>Hi {n}!</text>'):
+            with self.subTest(text=text):
+                self.assertEqual(self.fill(text, "n\nMia Li")[0]["Mia-Li.png"].tobytes(), whole["Mia-Li.png"].tobytes())
+
+    def test_long_words_stay_on_the_page(self):
+        rows = "n\nA\n" + "long words " * 3
+        for anchor, x in (("start", 100), ("middle", 100), ("end", 100), ("middle", 40)):
+            for turn in ("", 'transform="translate(20 0) scale(.9)"'):
+                with self.subTest(anchor=anchor, x=x, turn=turn):
+                    text = (f'<g {turn}><text x="{x}" y="50" style="text-anchor:{anchor};font-size:20px" fill="url(#none) red">'
+                            "{n}</text></g>")
+                    files, props = self.fill(text, rows)
+                    short, long = (self.ink(files[name]) for name in list(files)[:2])
+                    self.assertEqual(props["texts_made_smaller"], 1)
+                    self.assertGreaterEqual(long[0], 2)
+                    self.assertLessEqual(long[2], 198)
+                    self.assertAlmostEqual(short[3], long[3], delta=3)          # still on its line
+                    self.assertTrue(long[0] <= 6 or long[2] >= 194, long)       # and no smaller than it has to be
+        for count in (5, 8, 11):            # up to several pages wide
+            files, props = self.fill('<text x="5" y="50" font-size="16">{n}</text>', "n\n" + "long words " * count)
+            self.assertNotIn("warnings", props, count)
+            self.assertTrue(180 <= self.ink(next(iter(files.values())))[2] <= 198, count)
+        free, props = self.fill('<text x="100" y="50" font-size="20">{n}</text>', rows, fit_text=False)
+        self.assertGreaterEqual(self.ink(list(free.values())[1])[2], 195)
+        self.assertEqual(props["texts_made_smaller"], 0)
+
+    def test_words_stay_in_their_box(self):
+        text = ('<rect id="{n} box" x="60" y="20" width="80" height="60" opacity="0"/>'
+                '<text x="60" y="60" font-size="30">{n}</text>')
+        for box in (text, text.replace("{n} box", "_x7B_n_x7D__box")):
+            files, props = self.fill(box, "n\nHi\nA rather long name")
+            self.assertEqual(props["texts_made_smaller"], 1)
+            left, _, right, _ = self.ink(files["A-rather-long-name.png"])
+            self.assertGreaterEqual(left, 59)
+            self.assertTrue(130 <= right <= 142, right)
+        _, props = self.fill(text, "n\n" + "no room for all of this " * 9)
+        self.assertIn("no room", props["warnings"][0])
+
+    def test_words_that_run_off_the_page_by_design_are_left_alone(self):
+        text = '<text x="-8" y="104" font-size="40">{n}</text>'
+        self.assertEqual(self.fill(text, "n\nAg")[1]["texts_made_smaller"], 0)
+        files, props = self.fill(text, "n\na longer word")
+        self.assertEqual(props["texts_made_smaller"], 1)
+        self.assertGreater(self.ink(files["a-longer-word.png"])[2], 190)
+
+    def test_a_box_is_for_the_text_in_it(self):
+        text = ('<rect id="{n} box" x="10" y="5" width="90" height="40" {}/><text x="10" y="35" font-size="24">{n}</text>')
+        for hidden in ('opacity="0"', 'fill="none"', 'display="none"', 'style="visibility:hidden"'):
+            for around in ("{}", '<g style="display:none">{}</g>'):
+                with self.subTest(hidden=hidden, around=around):
+                    box, words = text.replace("{}", hidden).split("<text")
+                    _, props = self.fill(around.replace("{}", box) + "<text" + words, "n\nMia\nMaximiliane")
+                    self.assertEqual(props["texts_made_smaller"], 1)
+        # the same heading once more, outside of the box
+        files, props = self.fill(text.replace("{}", 'opacity="0"') + '<text x="10" y="90" font-size="24">{n}</text>', "n\nMia\nMaximiliane")
+        self.assertEqual(props["texts_made_smaller"], 1)
+        self.assertNotIn("warnings", props)
+        self.assertGreater(self.ink(files["Maximiliane.png"].crop((0, 60, 200, 100)))[2], 120)
+        # a second line below the box
+        two = text.replace("{}", 'opacity="0"').replace("{n}</text>", '{n}<tspan x="10" y="70">{r}</tspan></text>')
+        self.assertEqual(self.fill(two, "n,r\nMia,Guest")[1]["texts_made_smaller"], 0)
+
+    def test_thin_and_very_long_words(self):
+        thin = 'font-family="Montserrat, DejaVu Sans" font-weight="100"'
+        files, props = self.fill(f'<text x="20" y="60" font-size="8" {thin}>{{n}}</text>', "n\n" + "il " * 22, width=1000)
+        self.assertNotIn("no room", str(props.get("warnings")))     # that the font is missing may be said
+        self.assertLessEqual(self.ink(next(iter(files.values())))[2], 985)
+        files, props = self.fill('<text x="10" y="60" font-size="60">{n}</text>', "n\n" + "x" * 150)
+        self.assertIn("no room", props["warnings"][0])
+        top, bottom = (self.ink(next(iter(files.values())))[side] for side in (1, 3))
+        self.assertLess(bottom - top, 12)                   # as small as allowed
+
+    def test_two_boxes_of_one_name(self):
+        text = "".join(f'<rect id="{{n}} box{more}" x="10" y="{y}" width="{wide}" height="40" opacity="0"/>'
+                       f'<text x="10" y="{y + 30}" font-size="24">{{n}}</text>' for more, y, wide in (("", 5, 60), ("_2", 55, 100)))
+        files, props = self.fill(text, "n\nMaximiliane")
+        self.assertEqual(props["texts_made_smaller"], 2)
+        for y, wide in ((0, 70), (50, 110)):
+            self.assertAlmostEqual(self.ink(files["Maximiliane.png"].crop((0, y, 200, y + 50)))[2], wide, delta=3)
+
+    def test_words_that_look_like_a_picture_and_damaged_pictures(self):
+        good = "data:image/png;base64," + base64.b64encode(self.saved(Image.new("RGB", (4, 4), "red"))).decode()
+        for link, colour in ((good, (255, 0, 0)), ("data:image/png;base64,iVBOR", (255, 255, 255)), ("data:image/png;base64,*", (255, 255, 255))):
+            files, _ = self.fill(f'<image href="{link}" width="200" height="100"/><text y="-9">{{n}}</text>', "n\npicture-9.png")
+            self.assertEqual(files["picture-9.png.png"].getpixel((100, 50)), colour)
+
+    def test_equal_texts_in_different_places_are_measured_apart(self):
+        text = '<text x="10" y="40" font-size="16">{n}</text>'
+        files, props = self.fill(f'<g>{text}</g><g transform="translate(90 40)">{text}</g>', "n\nMaria Magdalena")
+        self.assertEqual(props["texts_made_smaller"], 1)
+        self.assertLessEqual(self.ink(files["Maria-Magdalena.png"])[2], 198)
+
+    def test_texts_placed_in_percent_and_with_effects(self):
+        for text in ('<text x="50%" y="50%" text-anchor="middle" font-size="20">{n}</text>',
+                     '<style>.a{filter:url(#f)}</style><defs><filter id="f"><feOffset dx="0" dy="1"/></filter></defs>'
+                     '<text class="a" x="100" y="50" text-anchor="middle" font-size="20">{n}</text>'):
+            files, props = self.fill(text, "n\nMia\n" + "long words " * 3)
+            self.assertEqual(props["texts_made_smaller"], 1)
+            left, _, right, _ = self.ink(files["Mia.png"])
+            self.assertAlmostEqual((left + right) / 2, 100, delta=3)
+        self.assertIn("not checked", self.fill('<text x="1em" y="50">{n}</text>', "n\nMia")[1]["warnings"][0])
+
+    def test_layers_as_different_programs_name_them(self):
+        photos, rows = {"m.png": Image.new("RGB", (40, 40), "red")}, "n,p\nmia,m"
+        shape, text = '<circle {} cx="{}" cy="50" r="30" fill="lime"/>', '<text x="-99">{n}</text>'
+        for names in (['id="{p}"', 'id="{p}_2"'], ['id="_x7B_p_x7D_"', 'id="_x7B_p_x7D__1_"'], ['id="_p_" data-name="{p}"'] * 2,
+                      ['xmlns:i="http://www.inkscape.org/namespaces/inkscape" i:label="{p}" id="path1"'] * 2):
+            with self.subTest(names=names):
+                files, _ = self.fill(text + "".join(shape.format(name, x) for name, x in zip(names, (50, 150))), rows, photos)
+                for x in (50, 150):
+                    self.near(files["mia.png"].getpixel((x, 50)), (255, 0, 0))
+        files, _ = self.fill(text + f'<g id="{{p}}" opacity=".5">{shape.format("", 50)}</g>', rows, photos)
+        self.near(files["mia.png"].getpixel((50, 50)), (255, 128, 128))
+        files, props = self.fill(text + '<path id="{p}" d="M0 0H100V100Z"/>', rows, photos)
+        self.assertIn("{p} is not one circle", props["warnings"][0])
+        # Figma names a text after its words, and a group can have the name of a text in it
+        files, props = self.fill('<g id="{n}"><rect width="9" height="9"/><text id="{n}" y="50">{n}</text></g>', rows)
+        self.assertNotIn("warnings", props)
+
+    def test_effects_on_a_photo_shape(self):
+        photos = {"m.png": Image.new("RGB", (40, 40), "red")}
+        for name, value in (("opacity", ".5"), ("clip-path", "url(#c)")):
+            for form in (f'{name}="{value}"', f'style="fill:lime;{name}:{value}"'):
+                with self.subTest(form=form):
+                    files, _ = self.fill('<clipPath id="c"><rect width="100" height="100"/></clipPath><text x="-99">{p}</text>'
+                                         f'<rect id="{{p}}" x="50" width="100" height="100" fill="lime" {form}/>', "p\nm", photos)
+                    left, right = (files["m.png"].getpixel((x, 50)) for x in (75, 125))
+                    self.near(left, (255, 128, 128) if name == "opacity" else (255, 0, 0))
+                    self.near(right, (255, 128, 128) if name == "opacity" else (255, 255, 255))
+
+    def test_names_in_other_scripts_and_other_archives(self):
+        names = ["\u0938\u0940\u0924\u093e", "Zo\u00eb", "e\u0301"]
+        files, _ = self.fill("<text>{n}</text>", "n\n" + "\n".join(names))
+        self.assertEqual(list(files), [names[0] + ".png", names[1] + ".png", "\u00e9.png", "all.pdf"])
+        # a Mac writes such names without saying how, and with the accent as a letter of its own
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("Zoe\u0308.png", self.saved(Image.new("RGB", (9, 9), "red")))
+            archive.writestr("__MACOSX/Zoe\u0308.png", b"no picture")
+        raw = data.getvalue()
+        for mark, at in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+            for match in list(re.finditer(re.escape(mark), raw)):
+                raw = raw[:match.start() + at] + b"\0\0" + raw[match.start() + at + 2:]
+        import fill_design
+        path = os.path.join(self.tmp, "mac.zip")
+        with open(path, "wb") as f:
+            f.write(raw)
+        self.assertTrue(fill_design.Photos(path).link("Zo\u00eb", 1).startswith("data:image/jpeg"))
+
+    def test_no_file_is_there_twice(self):
+        files, _ = self.fill("<text>{n}</text>", "n\nall\nall-2\nALL", format="pdf")
+        self.assertEqual(list(files), ["all.pdf", "all-2.pdf", "ALL-3.pdf", "all-4.pdf"])
+
+    def test_commas_in_the_first_heading(self):
+        files, _ = self.fill("<text>{Last, First}{n}</text>", 'sep=;\n"Last, First";n\nLi;1\n')
+        self.assertEqual(list(files), ["Li.png", "all.pdf"])
+
+    def test_colour_profiles_of_photos(self):
+        swapped = bytearray(ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
+        red, green = swapped.index(b"rXYZ"), swapped.index(b"gXYZ")
+        swapped[red:red + 4], swapped[green:green + 4] = b"gXYZ", b"rXYZ"
+        photo = self.saved(Image.new("RGB", (40, 40), (255, 0, 0)), icc_profile=bytes(swapped))
+        files, _ = self.fill('<image href="{p}" width="100" height="100"/>', "p\nm", {"m.png": photo})
+        self.near(files["m.png"].getpixel((50, 50)), (0, 255, 0), 30)
+
+    def test_names_of_single_fonts(self):
+        text = '<style>.a{{font-family:{0}}}</style><text x="10" y="50" font-size="30" {1}>{{n}} iii WWW</text>'
+        plain, _ = self.fill(text.format("serif", 'font-family="DejaVu Sans Mono"'), "n\na")
+        bold, _ = self.fill(text.format("serif", 'font-family="DejaVu Sans Mono" font-weight="700"'), "n\na")
+        self.assertNotEqual(plain["a.png"].tobytes(), bold["a.png"].tobytes())
+        for named in (text.format("serif", 'font-family="DejaVuSansMono-Bold"'), text.format("'DejaVuSansMono-Bold'", 'class="a"')):
+            files, props = self.fill(named, "n\na")
+            self.assertNotIn("warnings", props)
+            self.assertEqual(files["a.png"].tobytes(), bold["a.png"].tobytes())
+        kept, _ = self.fill(text.format("serif", 'style="font-weight:700;font-family:DejaVuSansMono"'), "n\na")
+        self.assertEqual(kept["a.png"].tobytes(), bold["a.png"].tobytes())
+        if "Liberation Sans" in typst.Fonts().families():
+            for name in ("ArialMT", "Arial-BoldMT", "Arial-BoldItalicMT", "TimesNewRomanPS-BoldMT"):
+                self.assertNotIn("warnings", self.fill(text.format(name, 'class="a"'), "n\na")[1], name)
+
+    def test_large_pictures_are_kept_once_and_limited(self):
+        import fill_design
+        noise = Image.effect_noise((300, 300), 90)
+        link = fill_design._data_link(noise.convert("RGB"))
+        design = f'<image href="{link}" width="200" height="100"/><text x="-99">{{n}}</text>'
+        files, _ = self.fill(design, "n\na\nb")
+        self.assertGreater(len(self.ink(files["b.png"])), 0)
+        with mock.patch.object(fill_design, "MOST_BYTES", len(link)), self.assertRaisesRegex(ValueError, "all pages together"):
+            fill_design.write(os.path.join(self.tmp, "design.svg"), "n\na\nb", None, {}, self.tmp)
+        with mock.patch.object(fill_design, "MOST_ROWS", 2), self.assertRaisesRegex(ValueError, "2 is the most"):
+            fill_design.read_rows("n\na\nb\nc")
+
+    def test_a_misspelt_heading_in_the_drawing_is_reported(self):
+        _, props = self.fill('<rect width="9" height="9" fill="{color}"/><text>{n}</text>', "n,colour\na,red")
+        self.assertIn("{color}", props["warnings"][0])
+
+    def test_photos_fill_their_shape(self):
+        photo = Image.new("RGB", (80, 40), "blue")
+        photo.paste("red", (20, 0, 60, 40))                             # the middle, which a square place shows
+        turned = Image.Exif()
+        turned[274] = 6
+        lying = Image.new("RGB", (40, 80), "blue")
+        lying.paste("red", (0, 0, 40, 40))                              # on the right once it is turned
+        photos = {"faces/Mia.png": photo, "leo.jpg": self.saved(lying, "JPEG", exif=turned, quality=95), "notes.txt": b"-"}
+        rows = "n,p\nmia,mia\nleo,faces/../leo.jpg\nnobody,\n".replace("faces/../", "")
+        for shape in ('<circle id="{p}" cx="100" cy="50" r="40" fill="lime" stroke="black" stroke-width="4"/>',
+                      '<ellipse id="{p}" cx="50" cy="25" rx="20" ry="20" fill="lime" transform="scale(2)"/>',
+                      '<rect id="_x7B_p_x7D_" x="60" y="10" width="80" height="80" rx="40" style="fill:lime"/>'):
+            with self.subTest(shape=shape):
+                files, _ = self.fill(shape + '<text x="-99">{n}</text>', rows, photos)
+                for x in (70, 100, 130):
+                    self.near(files["mia.png"].getpixel((x, 50)), (255, 0, 0))
+                self.near(files["leo.png"].getpixel((130, 50)), (255, 0, 0))
+                self.near(files["leo.png"].getpixel((70, 50)), (0, 0, 255))
+                self.assertEqual(files["nobody.png"].getpixel((100, 50)), (0, 255, 0))       # the shape as it was drawn
+                for picture in files["mia.png"], files["leo.png"]:
+                    self.assertEqual(picture.getpixel((62, 12)), (255, 255, 255))            # cut to the outline
+        for link in ("href", "xlink:href"):
+            image = f'<text x="-99">{{n}}</text><image {link}="{{p}}" x="60" y="10" width="80" height="80"/>'
+            files, _ = self.fill(image, rows, photos)
+            self.near(files["mia.png"].getpixel((62, 12)), (255, 0, 0))
+            self.assertIsNone(self.ink(files["nobody.png"]))
+
+    def test_the_colours_and_the_transparency_of_photos(self):
+        clear = Image.new("RGBA", (40, 40), (255, 0, 0, 0))
+        clear.paste((0, 0, 255, 255), (0, 0, 20, 40))
+        key = self.saved(Image.new("L", (40, 40), 9), transparency=9)
+        photos = {"clear.png": clear, "gray.png": Image.new("I;16", (40, 40), 32896), "ink.jpg": self.saved(
+            Image.new("CMYK", (40, 40), (0, 255, 255, 0)), "JPEG", quality=95), "key.png": key}
+        files, _ = self.fill('<image href="{p}" width="100" height="100"/>', "p\nclear\ngray\nink\nkey", photos)
+        for name, place, colour in (("clear", (20, 50), (0, 0, 255)), ("clear", (80, 50), (255, 255, 255)),
+                                    ("gray", (50, 50), (128, 128, 128)), ("ink", (50, 50), (255, 0, 0)),
+                                    ("key", (50, 50), (255, 255, 255))):
+            with self.subTest(name, place=place):
+                self.near(files[name + ".png"].getpixel(place), colour, 30)
+
+    def test_sizes(self):
+        text = '<rect width="1000" height="500" fill="red"/><text x="-99">{n}</text>'
+        for head, size, page in (('width="100mm" height="50mm" viewBox="0 0 1000 500"', (378, 189), (283.46, 141.73)),
+                                 ('viewBox="0 0 1000 500"', (1000, 500), (750, 375)),
+                                 ('width="100%" height="100%" viewBox="0,0,1000,500"', (1000, 500), (750, 375)),
+                                 ('width="4in" height="2in"', (384, 192), (288, 144))):
+            with self.subTest(head=head):
+                files, _ = self.fill(text, "n\na", head=head)
+                self.assertEqual(files["a.png"].size, size)
+                self.assertEqual({files["a.png"].getpixel(place) for place in ((0, 0), (size[0] - 1, size[1] - 1))}, {(255, 0, 0)})
+                box = re.search(rb"/MediaBox\s*\[\s*0\s+0\s+([\d.]+)\s+([\d.]+)", files["all.pdf"])
+                self.near([float(side) for side in box.groups()], page, 0.1)
+        for width in (333, 1081):
+            files, props = self.fill(text, "n\na", head='viewBox="0 0 1000 567"', width=width)
+            self.assertEqual(files["a.png"].size, (width, round(width * 0.567)))
+            self.assertEqual((props["width"], props["height"]), files["a.png"].size)
+
+    def test_single_pdfs_and_file_names(self):
+        rows = "class,name\n1/a,Mia\n1/a,mia\n2,CON\n,??\n" + "x" * 200 + ",y"
+        files, _ = self.fill("<text>{name}</text>", rows, format="pdf", name="{name}")
+        self.assertEqual(list(files), ["Mia.pdf", "mia-2.pdf", "card-CON.pdf", "0004.pdf", "y.pdf", "all.pdf"])
+        self.assertTrue(all(data.startswith(b"%PDF") for data in files.values()))
+        self.assertEqual(len({bytes(data) for data in files.values()}), len(files))     # each has its own row
+        files, _ = self.fill("<text>{name}</text>", rows, name="{row}-{class}")
+        self.assertEqual(list(files)[:3], ["1-1-a.png", "2-1-a.png", "3-2.png"])
+        self.assertLess(max(map(len, files)), 90)
+
+    def test_fonts(self):
+        text = '<text x="10" y="50" font-size="30" {}>{{n}} iii WWW</text>'
+        fonts = typst.Fonts().families()
+        files, props = self.fill(text.format('font-family="No Such Font"'), "n\na")
+        self.assertEqual(props["warnings"], ["Font not installed, another one is used: No Such Font"])
+        self.assertIsNotNone(self.ink(files["a.png"]))
+        for how in ('font-family="No Such Font, {}"', "font-family=\"'{}', serif\"", 'style="font-size:30px;font-family:{}"'):
+            made, props = self.fill(text.format(how.format("DejaVu Sans Mono")), "n\na")
+            self.assertIn("DejaVu Sans Mono", fonts)            # it comes with the tool
+            self.assertNotIn("warnings", props)
+            left, _, right, _ = self.ink(made["a.png"])
+            self.near((right - left,), (164,), 5)               # nine letters of one width
+
+    def test_a_long_list_is_made_in_parts(self):
+        files, _ = self.fill('<rect width="{row}" height="100"/><text x="-99">{n}</text>',
+                             "n\n" + "\n".join(f"card {n}" for n in range(1, 61)))
+        self.assertEqual(len(files), 61)
+        for n in (1, 25, 26, 60):
+            self.assertAlmostEqual(self.ink(files[f"card-{n}.png"])[2], n, delta=1)
+
+    def test_the_same_input_gives_the_same_file(self):
+        made = []
+        for _ in range(2):
+            self.fill("<text y='50'>{n}</text>", "n\nMia\nLeo")
+            with open(os.path.join(self.tmp, "cards.zip"), "rb") as f:
+                made.append(f.read())
+        self.assertEqual(*made)
+
+    def test_what_is_wrong_is_said_plainly(self):
+        text, photo = "<text>{name}</text>", '<circle id="{p}" r="9"/>'
+        for inside, rows, photos, words in (
+                (text, "town\nRome", None, "no column {name}. It has: town"),
+                (text, "name", None, "no rows"), (text, "", None, "empty"),
+                (text, "name,name\na,b", None, "heading of its own"), (text, "name\na, b", None, "row 1 has more cells"),
+                ("<text>Hello</text>", "name\na", None, "no field to fill"),
+                (photo, "p\na.png", None, "ZIP with the pictures"),
+                (photo, "p\n\"\"\na.png", {"b.png": Image.new("L", (9, 9))}, "asks for the picture a.png"),
+                (photo, "p\na", {"a.png": Image.new("L", (9, 9)), "x/a.jpg": b""}, "has 2 of that name"),
+                (photo, "p\na", {"a.png": b"no picture"}, "a.png cannot be read"),
+                ("<text>", "name\na", None, "not a readable SVG")):
+            with self.subTest(words):
+                self.assertIn(words, self.fill(inside, rows, photos))
+        self.assertIn("how large", self.fill(text, "name\na", head=""))
+        self.assertIn("too large", self.fill(text, "name\na", width=20000, head='width="9" height="9"'))
+
+    def test_nothing_outside_the_design_is_read(self):
+        secret = os.path.join(self.tmp, "secret.png")
+        Image.new("RGB", (9, 9), "red").save(secret)
+        for link in ("secret.png", secret, "file://" + secret, "../secret.png"):
+            files, props = self.fill(f'<image href="{link}" width="200" height="100"/><text y="-9">{{n}}</text>', "n\na")
+            self.assertIsNone(self.ink(files["a.png"]))
+            self.assertIn("missing", props["warnings"][0])
+        files, _ = self.fill('<image xlink:href="data:,{n}" width="200" height="100"/><text y="-9">{n}</text>', f'n\n"{secret}"')
+        self.assertIsNone(self.ink(next(iter(files.values()))))
 
 
 if __name__ == "__main__":

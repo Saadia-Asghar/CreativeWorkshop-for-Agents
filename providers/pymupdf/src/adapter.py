@@ -680,6 +680,44 @@ def _insert_pages(result, source, start=0, stop=None):
             result.xref_set_key(link["xref"], "A/D", f"[{target.xref} 0 R{tail}]")
 
 
+def pdf_split_spreads(inp, s, out_dir):
+    fraction = s.get("split_percent", 50)
+    if type(fraction) not in (float, int) or not 1 <= fraction <= 99:
+        raise ValueError("split_percent must be between 1 and 99")
+    path = os.path.join(out_dir, "pages.pdf")
+    with fitz.open(inp) as source, fitz.open() as result:
+        _require_unlocked(source)
+        if not source.is_pdf or not len(source):
+            raise ValueError("supply a scanned PDF")
+        if source.get_ocgs():
+            raise ValueError("this PDF has layers. Export a flat copy to preserve layer visibility")
+        for index, page in enumerate(source):
+            if index == 0 and s.get("keep_cover"):
+                result.insert_pdf(source, from_page=0, to_page=0)
+                continue
+            # Split in display coordinates, even when the scanner stored a rotated page.
+            box = page.rect
+            rotation = page.rotation
+            unrotate = fitz.Matrix(-rotation)
+            if rotation:
+                # Use the visible box in points, including the page's custom unit scale.
+                offset = (box * unrotate).top_left
+                unrotate.e -= offset.x
+                unrotate.f -= offset.y
+                page.set_rotation(0)
+            fold = box.width * fraction / 100
+            sides = [fitz.Rect(0, 0, fold, box.height), fitz.Rect(fold, 0, box.width, box.height)]
+            if s.get("right_to_left"):
+                sides.reverse()
+            for side in sides:
+                target = result.new_page(width=side.width, height=side.height)
+                if page.get_contents():
+                    target.show_pdf_page(target.rect, source, index, clip=side * unrotate, rotate=-rotation)
+        result.save(path, garbage=3, deflate=True, no_new_id=True)
+        props = {"pages": len(result), "format": "pdf", "bytes": os.path.getsize(path)}
+    return {"document": {"path": path, "format": "pdf", "props": props}}
+
+
 def pdf_interleave(inp, s, out_dir, backs):
     order = s.get("back_order", "same")
     if order not in ("same", "reversed"):
@@ -2278,6 +2316,7 @@ HANDLERS = {
     "document.pdf.mini-zine": pdf_mini_zine,
     "document.pdf.interleave": pdf_interleave,
     "document.pdf.remove-blank-pages": pdf_remove_blank_pages,
+    "document.pdf.split-spreads": pdf_split_spreads,
     "document.pdf.bookmarks": pdf_bookmarks,
     "document.pdf.split-bookmarks": pdf_split_bookmarks,
     "document.pdf.table-of-contents": table_of_contents.build,

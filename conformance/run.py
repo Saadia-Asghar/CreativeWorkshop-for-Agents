@@ -38,8 +38,11 @@ FIXTURES = {
     "Any": os.path.join(ROOT, "conformance", "fixtures", "image", "landscape.png"),
 }
 CAPABILITY_FIXTURES = {
+    "design.template.render": os.path.join(ROOT, "docs", "guides", "fill-a-design", "badge.svg"),
     "video.restore.color-drift": os.path.join(ROOT, "conformance", "fixtures", "video", "color-drift.mkv"),
     "audio.analyze.chords": os.path.join(ROOT, "conformance", "fixtures", "audio", "music.ogg"),
+    "video.frames.action-photo": os.path.join(ROOT, "conformance", "fixtures", "video", "thrown-ball.mp4"),
+    "video.generate.animatic": os.path.join(ROOT, "conformance", "fixtures", "data", "shots.json"),
     "image.segment.sheet-panels": os.path.join(ROOT, "conformance", "fixtures", "image", "sheet-panels.png"),
     "design.chart.from-table": os.path.join(ROOT, "conformance", "fixtures", "data", "visitors.csv"),
     "design.chart.map": os.path.join(ROOT, "conformance", "fixtures", "data", "countries.csv"),
@@ -64,12 +67,15 @@ CAPABILITY_FIXTURES = {
     "video.timeline.join-continuation": os.path.join(ROOT, "conformance", "fixtures", "video", "continuation-first.mp4"),
     "document.pdf.bookmarks": os.path.join(ROOT, "conformance", "fixtures", "document", "headings.pdf"),
     "design.typeset.math": os.path.join(ROOT, "conformance", "fixtures", "text", "steps.tex"),
+    "document.pdf.to-pdfa": os.path.join(ROOT, "conformance", "fixtures", "document", "archive-source.pdf"),
     "animation.sprite.unpack": os.path.join(ROOT, "conformance", "fixtures", "image", "sprites.png"),
     "document.scan.cleanup": os.path.join(ROOT, "conformance", "fixtures", "document", "scan.pdf"),
     "vector.convert.icon-font": os.path.join(ROOT, "conformance", "fixtures", "archive", "icons.zip"),
     "image.layers.to-psd": os.path.join(ROOT, "conformance", "fixtures", "layered", "character.ai"),
     "audio.edit.fit-length": os.path.join(ROOT, "conformance", "fixtures", "audio", "music.ogg"),
     "audio.edit.bleep": os.path.join(ROOT, "conformance", "fixtures", "audio", "speech.flac"),
+    "audio.mix.microphones": os.path.join(ROOT, "conformance", "fixtures", "archive", "microphones.zip"),
+    "audio.restore.de-ess": os.path.join(ROOT, "conformance", "fixtures", "audio", "speech.flac"),
     "audio.restore.enhance-speech": os.path.join(ROOT, "conformance", "fixtures", "audio", "speech.flac"),
     "document.convert.markup": os.path.join(ROOT, "conformance", "fixtures", "document", "sample.md"),
     "document.convert.html-to-pdf": os.path.join(ROOT, "conformance", "fixtures", "document", "sample.html"),
@@ -100,6 +106,8 @@ CAPABILITY_FIXTURES = {
 }
 
 EXTRA_FIXTURES = {      # when a second input needs more than any file of its type
+    "design.template.render": {"list": os.path.join(ROOT, "docs", "guides", "fill-a-design", "guests.csv"),
+                               "photos": os.path.join(ROOT, "docs", "guides", "fill-a-design", "photos.zip")},
     "video.restore.lock-background": {"mask": os.path.join(ROOT, "conformance", "fixtures", "video", "background-mask.mkv")},
     "font.inspect.compare": {"other": os.path.join(ROOT, "conformance", "fixtures", "font", "greek.ttf")},
     # the sample font names itself for old Macs only; nearly every font, and this copy, also does for Windows
@@ -125,6 +133,8 @@ EXTRA_FIXTURES = {      # when a second input needs more than any file of its ty
     "vector.convert.icon-font": {"codes": os.path.join(ROOT, "conformance", "fixtures", "data", "icons.json")},
     "video.effects.hide-areas": {"areas": os.path.join(ROOT, "conformance", "fixtures", "data", "areas.json")},
     "audio.edit.bleep": {"transcript": os.path.join(ROOT, "conformance", "fixtures", "data", "transcript.json")},
+    "video.generate.animatic": {"pictures": os.path.join(ROOT, "conformance", "fixtures", "archive", "animatic.zip")},
+    "video.composite.titles": {"titles": os.path.join(ROOT, "conformance", "fixtures", "text", "titles.txt"), "font": None},      # the tiny sample font lacks these letters
     "video.timeline.slideshow": {"beats": os.path.join(ROOT, "conformance", "fixtures", "data", "beats.json")},
     "video.timeline.apply-edit-blueprint": {
         "blueprint": os.path.join(ROOT, "conformance", "fixtures", "data", "edit-blueprint.json"),

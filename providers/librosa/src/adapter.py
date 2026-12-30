@@ -1,4 +1,4 @@
-"""librosa provider: speaks provider-protocol@1 for musical beat, tempo, pitch and key analysis, for fitting music to a length and for matching two recordings."""
+"""librosa provider: speaks provider-protocol@1 for musical beat, tempo, pitch and key analysis, for fitting music to a length, for loops and for matching two recordings."""
 import json
 import os
 import subprocess
@@ -15,11 +15,14 @@ import soundfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # tools run isolated: name our own folder
 import declip  # noqa: E402
+import de_ess  # noqa: E402
 import dynamic_range  # noqa: E402
 import chords  # noqa: E402
 import fit_music  # noqa: E402
+import loop  # noqa: E402
 import melody_drums  # noqa: E402
 import mic_sync  # noqa: E402
+import mix_mics  # noqa: E402
 import multicam  # noqa: E402
 import segments  # noqa: E402
 
@@ -244,8 +247,11 @@ HANDLERS = {
     "audio.analyze.chords": analyze_chords,
     "audio.edit.fit-length": fit_music.fit,
     "audio.restore.declip": restore_declip,
+    "audio.edit.loop": loop.make,
+    "audio.restore.de-ess": de_ess.soften,
     "audio.separate.melody-drums": separate_melody_drums,
 }
+RECORDINGS_HANDLERS = {"audio.mix.microphones": mix_mics.mix}
 VIDEO_HANDLERS = {"video.audio.sync": mic_sync.sync}
 ARCHIVE_HANDLERS = {"video.timeline.multicam": multicam.invoke}
 
@@ -254,6 +260,8 @@ def invoke(params):
     cap = params["capability"].split("@")[0]
     if cap in ARCHIVE_HANDLERS:
         return {"outputs": ARCHIVE_HANDLERS[cap](params["inputs"], params["settings"], params["output_dir"])}
+    if cap in RECORDINGS_HANDLERS:
+        return {"outputs": RECORDINGS_HANDLERS[cap](params["inputs"]["recordings"]["path"], params["settings"], params["output_dir"])}
     if cap in VIDEO_HANDLERS:
         inputs = params["inputs"]
         return {"outputs": VIDEO_HANDLERS[cap](inputs["video"]["path"], inputs["audio"]["path"],
@@ -266,7 +274,7 @@ def invoke(params):
 
 def describe(_params):
     return {"provider": PROVIDER, "upstream_version": librosa.__version__,
-            "bindings": [f"{k}@1" for k in (*HANDLERS, *VIDEO_HANDLERS, *ARCHIVE_HANDLERS)]}
+            "bindings": [f"{k}@1" for k in (*HANDLERS, *RECORDINGS_HANDLERS, *VIDEO_HANDLERS, *ARCHIVE_HANDLERS)]}
 
 
 METHODS = {"describe": describe, "invoke": invoke}

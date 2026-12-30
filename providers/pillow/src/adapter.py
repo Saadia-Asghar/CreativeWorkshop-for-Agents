@@ -36,6 +36,7 @@ import dither as dither_mod  # noqa: E402
 import duotone as duotone_mod  # noqa: E402
 from image_inputs import _float_to_16bit, _int_to_16bit, _open, _plain_16bit, _reading, _several_frames, _text_font, _to_8bit  # noqa: E402
 from brand_kit import design_brand_apply_kit, design_brand_extract_kit  # noqa: E402
+import jigsaw  # noqa: E402
 from print_sheet import print_sheet  # noqa: E402
 from sheet_panels import panel_rectangles  # noqa: E402
 
@@ -2027,6 +2028,7 @@ NEEDS_PIXELS = (
 )
 
 SPECIAL = (
+    "image.convert.jigsaw",
     "image.compress.web-budget",
     "image.format.convert",
     "image.geometry.slice",
@@ -2066,6 +2068,9 @@ def invoke(params):
 
     if capability == "image.animated.extract-frames":
         return {"outputs": {"archive": animated_extract_frames(params["inputs"]["image"]["path"], settings, output_dir)}}
+
+    if capability == "image.convert.jigsaw":
+        return {"outputs": {"archive": jigsaw.make(params["inputs"]["image"]["path"], settings, output_dir)}}
 
     if capability == "image.animated.assemble":
         return {"outputs": {"image": animated_assemble(params["inputs"]["frames"]["path"], settings, output_dir)}}
