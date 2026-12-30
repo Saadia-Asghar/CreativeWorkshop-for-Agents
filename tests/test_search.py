@@ -30,6 +30,7 @@ FIRST = {
     "turn text into speech": "audio.generate.speech",
     "voiceover": "audio.generate.speech",
     "make video vertical": ("video.transform.reframe", "video.transform.reframe-smart", "video.social.vertical-reel"),
+    "make bingo cards": "document.generate.bingo",
     "blur faces in a video": "video.effects.blur-faces",
     "caption my video": ("video.subtitle.burn-in", "video.subtitle.add-track", "video.social.post-kit"),
     "generate subtitles from a video": "video.subtitle.generate",

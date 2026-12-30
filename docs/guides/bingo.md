@@ -1,0 +1,28 @@
+# Make bingo cards
+
+![Two cards and the sheet for the caller](bingo/example.png)
+
+Write one word or short phrase on each line, as in [animals.txt](bingo/animals.txt).
+A first line such as `# Animals` is the title.
+
+```sh
+bin/cw run document.generate.bingo animals.txt -o cards.pdf
+bin/cw run document.generate.bingo animals.txt --size 3 --cards 12 --slips true -o easy.pdf
+```
+
+On Windows, use `bin\cw.cmd` instead of `bin/cw`.
+
+- **How many words:** a card of 5 by 5 needs at least 24, of 4 by 4 at least 16,
+  and of 3 by 3 at least 8. With about half as many again, the cards differ more.
+- **The caller:** the last page lists all words in the order to call them. In
+  this order, one card alone has the first full line across, down or from corner
+  to corner. The sheet says which card, and after how many words, so you know
+  how long the game takes. Use every card, or that promise does not hold.
+- **To leave it to chance:** set `slips` to `true`, cut out the words and draw
+  them from a bag.
+- **To learn a language:** print the words in one language and call them in
+  another.
+- **Another round:** change `seed` for new cards.
+
+Urdu, Arabic and Hebrew cards run from right to left. Your computer needs a font
+for the letters you use. On Linux, install the Noto fonts.
