@@ -5,10 +5,12 @@
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 import cv2
@@ -1667,6 +1669,327 @@ class LongExposure(unittest.TestCase):
         self.assertIn("holds still", self.expose(blank)[0]["message"])
         self.assertEqual(self.expose(blank, steady=False)[0]["pictures"], 24)
         self.assertEqual(self.expose(ADAPTER)[0]["code"], "input.unreadable")
+
+
+class FocusStack(unittest.TestCase):
+    """A detailed scene. Its left side is near, its right side far, and each photo is sharp in one zone."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.dir, random = tmp.name, np.random.default_rng(5)
+        scene = cv2.resize(random.integers(60, 200, (12, 18, 3), np.uint8), (720, 480), interpolation=cv2.INTER_CUBIC)
+        for x, y, size, *color in random.integers(0, (720, 480, 30, 255, 255, 255), (700, 6)).tolist():
+            cv2.rectangle(scene, (x, y), (x + size + 4, y + size // 2 + 4), color, -1)
+        cls.scene = cv2.GaussianBlur(scene, (0, 0), 0.6)
+        cls.series = [cls.focused(at) for at in (0.15, 0.5, 0.85)]
+
+    @classmethod
+    def focused(cls, at):
+        """Sharp around one place across the picture, softer with the distance from it."""
+        distance, result = np.abs(np.linspace(0, 1, 720) - at), cls.scene.astype(np.float32)
+        for level in range(1, 9):
+            soft = cv2.GaussianBlur(cls.scene, (0, 0), level * 0.9).astype(np.float32)
+            weight = np.clip((distance - 0.17) * 14 - (level - 1), 0, 1)[None, :, None]
+            result = result * (1 - weight) + soft * weight
+        return np.rint(result).astype(np.uint8)
+
+    def stack(self, pictures, icc=None, **settings):
+        import photos
+        paths = []
+        for n, picture in enumerate(pictures):
+            paths.append(os.path.join(self.dir, f"{self._testMethodName}{n}.png"))
+            photos.write(paths[-1], picture, icc)
+        out = tempfile.mkdtemp(dir=self.dir)
+        if len(paths) > 2:
+            settings["extra_images"] = ", ".join(paths[2:])
+        request = {"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+            "capability": "image.composite.focus-stack@1", "settings": settings, "output_dir": out,
+            "inputs": {"image": {"path": paths[0]}, "following": {"path": paths[1]}}}}
+        reply = json.loads(subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER], input=json.dumps(request) + "\n",
+                                          capture_output=True, text=True, encoding="utf-8", check=True).stdout)
+        if "error" in reply:
+            return reply["error"]["message"], None
+        image = reply["result"]["outputs"]["image"]
+        return cv2.imread(image["path"]), image["props"]
+
+    @staticmethod
+    def off(one, two):
+        return float(np.sqrt(np.mean((one.astype(float) - two) ** 2)))
+
+    def test_every_zone_is_as_sharp_as_the_scene(self):
+        result, props = self.stack(self.series)
+        self.assertEqual(result.shape, self.scene.shape)           # a tripod, so nothing is trimmed
+        best = min(self.off(photo, self.scene) for photo in self.series)
+        self.assertLess(self.off(result, self.scene), best / 4)
+        for left in range(0, 720, 120):
+            zone = np.s_[:, left:left + 120]
+            self.assertLess(self.off(result[zone], self.scene[zone]), 6, left)
+        self.assertEqual(props["photos"], 3)
+        self.assertTrue(all(share > 0.2 for share in props["sharpest_share"]), props)
+
+    def test_the_zoom_of_the_lens_and_a_moved_hand_are_undone(self):
+        moved = []
+        for photo, scale, shift in zip(self.series, (1.012, 1.0, 0.99), ((5, -3), (0, 0), (-4, 6))):
+            turn = cv2.getRotationMatrix2D((360, 240), 0.2 * shift[0], scale)
+            turn[:, 2] += shift
+            moved.append(cv2.warpAffine(photo, turn, (720, 480), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT))
+        result, props = self.stack(moved)
+        self.assertLess(props["width"], 720)
+        self.assertGreater(props["width"], 660)
+        # Trimmed, so find the place in the scene first.
+        place = cv2.minMaxLoc(cv2.matchTemplate(self.scene, result, cv2.TM_CCOEFF_NORMED))
+        self.assertGreater(place[1], 0.985)
+        unsteady, _ = self.stack(moved, align=False)
+        self.assertLess(self.off(result, self.scene[place[3][1]:, place[3][0]:][:result.shape[0], :result.shape[1]]),
+                        self.off(unsteady, self.scene))
+
+    def test_no_halos_and_the_colour_profile_stays(self):
+        white = np.full((200, 300, 3), 250, np.uint8)
+        cv2.circle(white, (150, 100), 50, (20, 20, 20), -1)
+        soft = cv2.GaussianBlur(white, (0, 0), 6)
+        result, _ = self.stack([soft, white], align=False)
+        self.assertLessEqual(int(result.max()), 250)
+        self.assertGreaterEqual(int(result.min()), 20)
+        self.assertLess(self.off(result, white), 8)
+
+    def test_photos_that_do_not_belong_together(self):
+        other = np.random.default_rng(9).integers(0, 255, (480, 720, 3), np.uint8)
+        self.assertIn("photo 1 does not show the same view", self.stack([other, self.series[1]])[0])
+        self.assertIn("different sizes: photo 1 is 720x480, others are 720x479", self.stack([self.series[0], self.series[1][:-1]])[0])
+
+    def many(self, count, size=64):
+        """A long series in which only the last photo is sharp."""
+        import photos
+        random = np.random.default_rng(3)
+        sharp = random.integers(0, 255, (size, size, 3), np.uint8)
+        paths = [os.path.join(self.dir, f"{self._testMethodName}{name}.png") for name in ("soft", "sharp")]
+        photos.write(paths[0], cv2.GaussianBlur(sharp, (0, 0), 4))
+        photos.write(paths[1], sharp)
+        return [paths[0]] * (count - 1) + [paths[1]], sharp
+
+    def test_the_longest_series_counts_every_photo(self):
+        import focus
+        paths, sharp = self.many(focus.MOST_PHOTOS)
+        out = focus.stack(paths, {"align": False}, tempfile.mkdtemp(dir=self.dir))
+        shares = out["props"]["sharpest_share"]
+        self.assertEqual((len(shares), out["props"]["photos"]), (focus.MOST_PHOTOS, focus.MOST_PHOTOS))
+        self.assertGreater(shares[-1], 0.99)                # number 299, beyond what one byte can count
+        self.assertLess(self.off(cv2.imread(out["path"]), sharp), 12)
+        with self.assertRaisesRegex(focus.Unsuitable, "300 is the most"):
+            focus.stack([*paths, paths[0]], {"align": False}, self.dir)
+
+    def test_a_long_series_needs_no_more_memory_than_a_short_one(self):
+        import focus
+        import tracemalloc
+        used = []
+        for count in (3, 12):
+            paths, _ = self.many(count, 512)
+            tracemalloc.start()
+            focus.stack(paths, {"align": False}, tempfile.mkdtemp(dir=self.dir))
+            used.append(tracemalloc.get_traced_memory()[1])
+            tracemalloc.stop()
+        self.assertLess(used[1], used[0] * 1.05)
+        with mock.patch.object(focus, "MOST_PIXELS", 512 * 512 - 1), self.assertRaisesRegex(focus.Unsuitable, "megapixels"):
+            focus.stack(paths, {}, self.dir)
+
+
+def written(wide=900, high=600, fine=4):
+    """How much of each pixel a looping signature covers, from 0 to 1: four arches, a dot over an i and an underline,
+    drawn four times larger and shrunk, so the edges are soft as a pen's are."""
+    big = np.zeros((high * fine, wide * fine), np.uint8)
+    turn = np.linspace(0, 7 * np.pi, 700)
+    path = np.stack([190 + 84 * turn / np.pi - 28 * np.sin(turn), 300 - 45 * np.cos(turn) + 18 * np.sin(turn / 3)], 1)
+    cv2.polylines(big, [np.round(path * fine).astype(np.int32)], False, 255, 4 * fine, cv2.LINE_AA)
+    cv2.circle(big, (232 * fine, 228 * fine), 3 * fine, 255, -1, cv2.LINE_AA)
+    cv2.line(big, (175 * fine, 352 * fine), (500 * fine, 344 * fine), 255, 3 * fine, cv2.LINE_AA)
+    return cv2.resize(big, (wide, high), interpolation=cv2.INTER_AREA).astype(np.float32) / 255
+
+
+def on_paper(cover, ink=(150, 60, 25), paper=(232, 238, 241), shade=True, specks=0, rules=(), seed=1):
+    """A phone photo of the signature: ink and pale blue rules multiply the paper, a shadow darkens its left half to
+    half, the sensor adds noise and the camera saves a JPEG."""
+    high, wide = cover.shape
+    picture = np.empty((high, wide, 3), np.float32)
+    picture[:] = paper
+    if rules:
+        ruled = np.zeros((high * 4, wide * 4), np.uint8)
+        drop = wide * np.tan(np.radians(1.5))              # tilted one and a half degrees: a page never lies straight
+        for y in rules:
+            cv2.line(ruled, (0, y * 4), (wide * 4, round((y + drop) * 4)), 255, 8, cv2.LINE_AA)
+        ruled = cv2.resize(ruled, (wide, high), interpolation=cv2.INTER_AREA).astype(np.float32) / 255
+        picture *= 1 - ruled[..., None] * (1 - np.array([200, 170, 150], np.float32) / 255)
+    picture *= 1 - cover[..., None] * (1 - np.array(ink, np.float32) / 255)
+    rng = np.random.default_rng(seed)
+    for _ in range(specks):
+        cv2.circle(picture, (int(rng.integers(0, wide)), int(rng.integers(0, high))), 1, (60, 60, 60), -1)
+    if shade:
+        across = np.linspace(0.5, 1.0, wide)[None, :]
+        ys, xs = np.mgrid[0:high, 0:wide]
+        picture *= (across * (1 - 0.25 * np.exp(-(((xs - 680) / 200) ** 2 + ((ys - 150) / 150) ** 2))))[..., None]
+    picture += rng.normal(0, 3, picture.shape)
+    return cv2.imdecode(cv2.imencode(".jpg", np.clip(picture, 0, 255).astype(np.uint8),
+                                     [cv2.IMWRITE_JPEG_QUALITY, 88])[1], cv2.IMREAD_COLOR)
+
+
+class LiftSignature(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.dir = tempfile.mkdtemp()
+        cls.cover = written()
+        cls.truth = cls.cover > 0.5
+        cls.near = cv2.dilate(cls.truth.astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool)
+        cls.photo = cls.save("signature.jpg", on_paper(cls.cover))
+
+    @classmethod
+    def save(cls, name, picture):
+        path = os.path.join(cls.dir, name)
+        cv2.imwrite(path, picture, [cv2.IMWRITE_JPEG_QUALITY, 95])
+        return path
+
+    def lift(self, path, **settings):
+        out = tempfile.mkdtemp(dir=self.dir)
+        request = {"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+            "capability": "image.background.signature@1", "inputs": {"image": {"path": path}},
+            "settings": settings, "output_dir": out}}
+        reply = json.loads(subprocess.run([sys.executable, "-I", ADAPTER], input=json.dumps(request) + "\n",
+                                          capture_output=True, text=True, check=True).stdout)
+        if "error" in reply:
+            return reply["error"]["data"]
+        image = reply["result"]["outputs"]["image"]
+        image["pixels"] = cv2.imread(image["path"], cv2.IMREAD_UNCHANGED)
+        return image
+
+    def assertBox(self, box, left, top):
+        """The picture is cut 16 pixels around the strokes, give or take their soft edge."""
+        ys, xs = np.nonzero(self.truth)
+        x, y, w, h = box
+        wanted = (left + xs.min() - 16, top + ys.min() - 16, left + xs.max() + 17, top + ys.max() + 17)
+        self.assertTrue(all(abs(a - b) <= 3 for a, b in zip((x, y, x + w, y + h), wanted)), (box, wanted))
+
+    def placed(self, image):
+        """The truth and the area near it, cut to where the lifted picture came from."""
+        x, y, w, h = image["props"]["box"]
+        return self.truth[y:y + h, x:x + w], self.near[y:y + h, x:x + w]
+
+    def test_the_ink_comes_off_the_paper_and_out_of_the_shadow(self):
+        image = self.lift(self.photo)
+        pixels, props = image["pixels"], image["props"]
+        self.assertEqual(pixels.shape, (props["height"], props["width"], 4))
+        truth, near = self.placed(image)
+        alpha = pixels[..., 3]
+        drawn = alpha > 127
+        self.assertGreater((drawn & truth).sum() / (drawn | truth).sum(), 0.9)       # the strokes, no more, no less
+        self.assertEqual(((alpha > 0) & ~near).sum(), 0)                              # nothing of the paper or shadow
+        x, y, w, h = props["box"]
+        self.assertBox(props["box"], 0, 0)
+        core = cv2.erode(truth.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+        middle = w // 2
+        shaded, lit = alpha[:, :middle][core[:, :middle]].mean(), alpha[:, middle:][core[:, middle:]].mean()
+        self.assertGreater(min(shaded, lit), 240)                    # as solid in the shadow as in the light
+        blue, green, red = pixels[..., :3][core].astype(int).mean(axis=0)
+        self.assertGreater(blue, red + 80)                           # the ballpoint stays blue, neither grey nor pale
+        self.assertTrue(90 < blue < 200 and red < 60, (blue, green, red))
+        self.assertRegex(props["ink"], r"^#[0-9a-f]{6}$")
+
+    def test_specks_go_and_the_dot_on_the_i_stays(self):
+        image = self.lift(self.save("specks.jpg", on_paper(self.cover, specks=300)))
+        truth, near = self.placed(image)
+        alpha = image["pixels"][..., 3]
+        self.assertLess(((alpha > 0) & ~near).sum(), 5)
+        x, y, _, _ = image["props"]["box"]
+        self.assertGreater(alpha[228 - y, 232 - x], 200)
+
+    def test_ruled_lines_go_and_the_strokes_that_cross_them_stay(self):
+        # the line at 340 runs along the underline for half its length
+        ruled = self.save("ruled.jpg", on_paper(self.cover, rules=(100, 180, 260, 340, 420, 500)))
+        kept = self.lift(ruled)
+        self.assertEqual(kept["props"]["width"], 900)                # lines stay unless asked: they run edge to edge
+        self.assertEqual(kept["props"]["lines_removed"], 0)
+        image = self.lift(ruled, lines=True)
+        self.assertEqual(image["props"]["lines_removed"], 6)
+        truth, near = self.placed(image)
+        alpha = image["pixels"][..., 3]
+        self.assertLess(((alpha > 0) & ~near).sum(), 30)
+        drawn = alpha > 127
+        self.assertGreater((drawn & truth).sum() / (drawn | truth).sum(), 0.9)
+        pieces = cv2.connectedComponents(drawn.astype(np.uint8))[0]
+        self.assertEqual(pieces, cv2.connectedComponents(self.truth.astype(np.uint8))[0])    # no stroke cut through
+
+    def test_paper_on_a_table_gives_only_the_ink(self):
+        page = cv2.imread(self.photo)
+        rng = np.random.default_rng(3)
+        dark = np.clip(np.array([40, 70, 110]) + rng.integers(0, 25, (900, 1300, 3)), 0, 255).astype(np.uint8)
+        light = np.empty((900, 1300, 3), np.float32)
+        light[:] = (150, 185, 215)
+        grain = cv2.resize(cv2.GaussianBlur(rng.normal(0, 1, (900, 40)).astype(np.float32), (0, 0), 1.5), (1300, 900),
+                           interpolation=cv2.INTER_CUBIC)
+        light = np.clip(light * (1 + 0.08 * grain)[..., None], 0, 255).astype(np.uint8)
+        for name, table, (top, left) in (("dark", dark, (150, 200)), ("wood", light, (150, 200)),
+                                         ("edge", dark.copy(), (20, 20))):
+            with self.subTest(table=name):
+                table[top:top + 600, left:left + 900] = page
+                self.assertBox(self.lift(self.save(f"table-{name}.jpg", table))["props"]["box"], left, top)
+
+    def test_one_clean_colour_or_the_whole_photo(self):
+        for asked, wanted in (("black", (0, 0, 0)), ("blue", (0x93, 0x3a, 0x1f)), ("#C81E1E", (0x1e, 0x1e, 0xc8))):
+            with self.subTest(color=asked):
+                pixels = self.lift(self.photo, color=asked)["pixels"]
+                painted = pixels[pixels[..., 3] > 0][:, :3]
+                self.assertTrue((painted == wanted).all())
+        whole = self.lift(self.photo, crop=False, margin=0)
+        self.assertEqual(whole["props"]["box"], [0, 0, 900, 600])
+        self.assertEqual(whole["pixels"].shape, (600, 900, 4))
+        core = cv2.erode(self.truth.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+        self.assertGreater(whole["pixels"][..., 3][core].mean(), 240)                 # the ink where it was
+
+    def test_faint_pencil_and_red_ink(self):
+        for name, ink in (("pencil", (150, 150, 150)), ("red", (40, 40, 190))):
+            with self.subTest(ink=name):
+                image = self.lift(self.save(f"{name}.jpg", on_paper(self.cover, ink=ink)))
+                truth, near = self.placed(image)
+                drawn = image["pixels"][..., 3] > 127
+                self.assertGreater((drawn & truth).sum() / (drawn | truth).sum(), 0.85)
+                self.assertEqual(((image["pixels"][..., 3] > 0) & ~near).sum(), 0)
+        blue, green, red = (int(image["props"]["ink"][at:at + 2], 16) for at in (5, 3, 1))
+        self.assertGreater(red, blue + 80)
+
+    def test_a_photo_taken_sideways_comes_out_upright(self):
+        sideways = cv2.imencode(".jpg", cv2.rotate(cv2.imread(self.photo), cv2.ROTATE_90_COUNTERCLOCKWISE))[1].tobytes()
+        tag = b"MM\x00\x2a" + struct.pack(">IHHHII", 8, 1, 0x0112, 3, 1, 6 << 16) + b"\0" * 4   # turn right to view
+        app1 = b"Exif\0\0" + tag
+        path = os.path.join(self.dir, "sideways.jpg")
+        with open(path, "wb") as f:
+            f.write(sideways[:2] + b"\xff\xe1" + struct.pack(">H", len(app1) + 2) + app1 + sideways[2:])
+        upright, sideways_lift = self.lift(self.photo), self.lift(path)
+        self.assertEqual(sideways_lift["props"]["box"], upright["props"]["box"])
+
+    def test_the_colour_profile_stays(self):
+        import photos
+        icc = b"\0" * 16 + b"RGB " + b"\0" * 108
+        path = os.path.join(self.dir, "profiled.png")
+        photos.write(path, cv2.imread(self.photo), icc)
+        with open(self.lift(path)["path"], "rb") as f:
+            self.assertEqual(photos.profile(f.read()), icc)
+
+    def test_the_same_photo_gives_the_same_png(self):
+        first, second = (self.lift(self.photo, lines=True)["path"] for _ in range(2))
+        with open(first, "rb") as one, open(second, "rb") as two:
+            self.assertEqual(one.read(), two.read())
+
+    def test_what_cannot_be_lifted_is_explained(self):
+        blank = self.save("blank.jpg", on_paper(np.zeros_like(self.cover)))
+        reply = self.lift(blank)
+        self.assertEqual(reply["code"], "input.unsuitable")
+        self.assertIn("no ink was found in blank.jpg", reply["message"])
+        text = os.path.join(self.dir, "notes.jpg")
+        with open(text, "w") as f:
+            f.write("not a photo")
+        self.assertEqual(self.lift(text)["code"], "input.unreadable")
+        self.assertIn("purple", self.lift(self.photo, color="purple")["message"])
+        self.assertIn("sensitivity", self.lift(self.photo, sensitivity=2)["message"])
+        self.assertIn("margin", self.lift(self.photo, margin=-1)["message"])
 
 
 if __name__ == "__main__":
