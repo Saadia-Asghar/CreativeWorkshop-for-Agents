@@ -19,6 +19,8 @@ from pathlib import PureWindowsPath
 from urllib.parse import unquote, unquote_plus
 
 import fitz
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import table_of_contents  # noqa: E402
 from fitz import mupdf
 from PIL import Image, ImageChops, ImageCms, ImageFilter, ImageMath, ImageOps, ImageSequence
 
@@ -676,6 +678,44 @@ def _insert_pages(result, source, start=0, stop=None):
                 point = original["to"] * fitz.Matrix(mupdf.fz_invert_matrix(ctm))
                 tail = f" /XYZ {point.x:.8f} {point.y:.8f} {original['zoom']:.8f}"
             result.xref_set_key(link["xref"], "A/D", f"[{target.xref} 0 R{tail}]")
+
+
+def pdf_split_spreads(inp, s, out_dir):
+    fraction = s.get("split_percent", 50)
+    if type(fraction) not in (float, int) or not 1 <= fraction <= 99:
+        raise ValueError("split_percent must be between 1 and 99")
+    path = os.path.join(out_dir, "pages.pdf")
+    with fitz.open(inp) as source, fitz.open() as result:
+        _require_unlocked(source)
+        if not source.is_pdf or not len(source):
+            raise ValueError("supply a scanned PDF")
+        if source.get_ocgs():
+            raise ValueError("this PDF has layers. Export a flat copy to preserve layer visibility")
+        for index, page in enumerate(source):
+            if index == 0 and s.get("keep_cover"):
+                result.insert_pdf(source, from_page=0, to_page=0)
+                continue
+            # Split in display coordinates, even when the scanner stored a rotated page.
+            box = page.rect
+            rotation = page.rotation
+            unrotate = fitz.Matrix(-rotation)
+            if rotation:
+                # Use the visible box in points, including the page's custom unit scale.
+                offset = (box * unrotate).top_left
+                unrotate.e -= offset.x
+                unrotate.f -= offset.y
+                page.set_rotation(0)
+            fold = box.width * fraction / 100
+            sides = [fitz.Rect(0, 0, fold, box.height), fitz.Rect(fold, 0, box.width, box.height)]
+            if s.get("right_to_left"):
+                sides.reverse()
+            for side in sides:
+                target = result.new_page(width=side.width, height=side.height)
+                if page.get_contents():
+                    target.show_pdf_page(target.rect, source, index, clip=side * unrotate, rotate=-rotation)
+        result.save(path, garbage=3, deflate=True, no_new_id=True)
+        props = {"pages": len(result), "format": "pdf", "bytes": os.path.getsize(path)}
+    return {"document": {"path": path, "format": "pdf", "props": props}}
 
 
 def pdf_interleave(inp, s, out_dir, backs):
@@ -2059,6 +2099,66 @@ def pdf_compare_text(inp, s, out_dir, revised):
         return text_compare.write(original, updated, s, out_dir)
 
 
+def _ink(page):
+    """The share of a page that is written on. Paper may be yellow or gray, and scans have specks, shadows along
+    their edges and pale writing that shines through from the other side: none of that counts."""
+    picture = page.get_pixmap(dpi=72, colorspace=fitz.csGRAY, alpha=False)
+    image = Image.frombytes("L", (picture.width, picture.height), picture.samples)
+    x, y = max(1, round(image.width * 0.03)), max(1, round(image.height * 0.03))
+    if image.width > 4 * x and image.height > 4 * y:
+        image = image.crop((x, y, image.width - x, image.height - y))
+    shades = image.histogram()
+    count, paper, seen = image.width * image.height, 255, 0
+    for shade in range(255, -1, -1):        # the shade of the paper: half of the page is at least that bright
+        seen += shades[shade]
+        if seen * 2 >= count:
+            paper = shade
+            break
+    dark = paper < 100                      # a black page is printed all over, not empty
+    marks = image.point(lambda shade: 255 if shade < paper - 45 else 0)
+    solid = marks.filter(ImageFilter.MinFilter(3)).histogram()[255] * 9     # wider than two dots
+    lines = marks.filter(ImageFilter.BoxBlur(1)).histogram()
+    drawn = sum(lines[85:])                 # at least three marks close together, such as letters and thin lines
+    return 1.0 if dark else max(solid, drawn) / count
+
+
+def _untouched(page):
+    """Whether the page has one even shade up to its edges. The strictest look: a speck or the palest word is content."""
+    picture = page.get_pixmap(dpi=144, colorspace=fitz.csRGB, alpha=False)
+    shades = Image.frombytes("RGB", (picture.width, picture.height), picture.samples).getextrema()
+    return all(low == high for low, high in shades) and min(low for low, _ in shades) >= 100      # dark all over is printed
+
+
+def pdf_remove_blank_pages(inp, s, out_dir):
+    least = float(s.get("tolerance", 0.002)) / 100
+    out = os.path.join(out_dir, "document.pdf")
+    with fitz.open(inp) as doc:
+        _require_unlocked(doc)
+        if not doc.is_pdf or not len(doc):
+            raise ValueError("needs a PDF with at least one page")
+        empty = []
+        for page in doc:
+            # A note or a form field is content, also when nothing is drawn yet.
+            if next(page.annots() or (), None) or next(page.widgets() or (), None):
+                continue
+            if _ink(page) <= least if least else _untouched(page):
+                empty.append(page.number)
+        count = len(doc)
+        if len(empty) == count:
+            raise ValueError("every page is empty, so nothing would be left. If they hold very faint writing, set "
+                             "tolerance to 0")
+        if s.get("keep_pairs", False):      # a sheet of paper goes only when both of its sides are empty
+            gone = set(empty)
+            empty = [n for n in empty if (n ^ 1) in gone or (n ^ 1) >= count]
+        if empty:
+            doc.delete_pages(empty)
+        doc.save(out, garbage=3, deflate=True, no_new_id=True)
+        left = len(doc)
+    return {"document": {"path": out, "format": "pdf", "props": {
+        "format": "pdf", "pages": left, "removed": len(empty), "removed_pages": [n + 1 for n in empty],
+        "bytes": os.path.getsize(out)}}}
+
+
 def _print_boxes(page, obj, min_bleed, issues):
     """Compare boxes in unrotated PDF coordinates, then size the finished sheet."""
     unit = mupdf.pdf_dict_gets(obj, "UserUnit")
@@ -2222,8 +2322,11 @@ HANDLERS = {
     "document.pdf.impose": pdf_impose,
     "document.pdf.mini-zine": pdf_mini_zine,
     "document.pdf.interleave": pdf_interleave,
+    "document.pdf.remove-blank-pages": pdf_remove_blank_pages,
+    "document.pdf.split-spreads": pdf_split_spreads,
     "document.pdf.bookmarks": pdf_bookmarks,
     "document.pdf.split-bookmarks": pdf_split_bookmarks,
+    "document.pdf.table-of-contents": table_of_contents.build,
     "document.scan.cleanup": scan_cleanup,
     "vector.convert.to-svg": vector_to_svg,
     "document.extract.attachments": extract_attachments,

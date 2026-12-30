@@ -14,6 +14,8 @@ import xml.etree.ElementTree as ET
 
 import coloraide
 from coloraide import Color
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import dark_mode  # noqa: E402
 
 PROVIDER = "coloraide"
 
@@ -727,6 +729,22 @@ def accessibility_contrast_grid(params):
                                               {"pairs": len(pairs), "readable_pairs": readable})}}
 
 
+
+def palette_dark_mode(params):
+    settings = params.get("settings") or {}
+    entries = _load_palette(params["inputs"]["palette"]["path"])
+    swatches, surface_hex = dark_mode.convert_palette(
+        entries,
+        direction=str(settings.get("direction", "to-dark")),
+        surface_lightness=float(settings.get("surface_lightness", 0.16)),
+        min_contrast=float(settings.get("min_contrast", 4.5)),
+        desaturate=float(settings.get("desaturate", 0.15)),
+        preserve_names=bool(settings.get("preserve_names", True)),
+    )
+    return {"outputs": {"palette": _write_palette(
+        params["output_dir"], swatches, {"direction": str(settings.get("direction", "to-dark")), "surface": surface_hex}
+    )}}
+
 CAPABILITIES = {
     "color.generate.pattern": generate_pattern,
     "color.convert.values": convert_values,
@@ -738,6 +756,7 @@ CAPABILITIES = {
     "color.palette.scale": palette_scale,
     "color.palette.swatches": palette_swatches,
     "color.palette.export-tokens": palette_export_tokens,
+    "color.palette.dark-mode": palette_dark_mode,
 }
 
 

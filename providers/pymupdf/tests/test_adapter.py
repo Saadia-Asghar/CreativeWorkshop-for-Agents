@@ -1867,6 +1867,84 @@ class ScanCleanupTests(AdapterTestCase):
                 self.assertEqual(os.listdir(self.tmp), ["annotated.pdf"])
 
 
+class SpreadTests(AdapterTestCase):
+    def split(self, rotation=0, **settings):
+        path = os.path.join(self.tmp, "book.pdf")
+        with fitz.open() as book:
+            book.new_page(width=100, height=100)
+            for _ in range(3):
+                page = book.new_page(width=200, height=100)
+                page.draw_rect((0, 0, 100, 100), fill=(1, 0, 0), color=None)
+                page.draw_rect((100, 0, 200, 100), fill=(0, 0, 1), color=None)
+                page.set_rotation(rotation)
+            book.save(path)
+        return self.call({"method": "invoke", "params": {
+            "capability": "document.pdf.split-spreads@1", "settings": settings,
+            "inputs": {"document": {"path": path}}, "output_dir": self.tmp}})[0]
+
+    def test_cropped_rotated_pages_reassemble_pixel_for_pixel(self):
+        path = os.path.join(self.tmp, "cropped.pdf")
+        with fitz.open() as book:
+            originals = []
+            for unit in (1, 2):
+                for crop in (False, True):
+                    for angle in (0, 90, 180, 270):
+                        page = book.new_page(width=200, height=100)
+                        page.draw_rect((20, 10, 100, 80), fill=(1, 0, 0), color=None)
+                        page.draw_rect((100, 25, 175, 90), fill=(0, 0, 1), color=None)
+                        if crop:
+                            page.set_cropbox(fitz.Rect(10, 5, 190, 95))
+                        page.set_rotation(angle)
+                        book.xref_set_key(page.xref, "UserUnit", str(unit))
+                        originals.append(page.get_pixmap())
+            book.save(path)
+        reply = self.call({"method": "invoke", "params": {
+            "capability": "document.pdf.split-spreads@1", "settings": {"split_percent": 40},
+            "inputs": {"document": {"path": path}}, "output_dir": self.tmp}})[0]
+        with fitz.open(reply["result"]["outputs"]["document"]["path"]) as doc:
+            self.assertEqual(len(doc), 2 * len(originals))
+            for i, original in enumerate(originals):
+                fold = original.width * 2 // 5
+                for j, (start, stop) in enumerate(((0, fold), (fold, original.width))):
+                    half = doc[2 * i + j].get_pixmap()
+                    self.assertEqual((half.width, half.height), (stop - start, original.height))
+                    pixels = original.samples
+                    expected = b"".join(pixels[y + start * 3:y + stop * 3]
+                                        for y in range(0, len(pixels), original.stride))
+                    self.assertEqual(half.samples, expected)
+
+    def test_hidden_layers_are_not_exposed(self):
+        path = os.path.join(self.tmp, "layers.pdf")
+        with fitz.open() as book:
+            layer = book.add_ocg("Private", on=0)
+            book.new_page().insert_text((40, 50), "Hidden", oc=layer)
+            book.save(path)
+        reply = self.call({"method": "invoke", "params": {
+            "capability": "document.pdf.split-spreads@1", "settings": {},
+            "inputs": {"document": {"path": path}}, "output_dir": self.tmp}})[0]
+        self.assertIn("layers", reply["error"]["message"])
+
+    def test_cover_and_three_spreads(self):
+        reply = self.split(keep_cover=True)
+        with fitz.open(reply["result"]["outputs"]["document"]["path"]) as doc:
+            self.assertEqual(len(doc), 7)
+            self.assertEqual([p.get_pixmap().pixel(50, 50) for p in doc][1:], [(255, 0, 0), (0, 0, 255)] * 3)
+
+    def test_offset_fold_and_right_first(self):
+        reply = self.split(right_to_left=True, split_percent=40)
+        with fitz.open(reply["result"]["outputs"]["document"]["path"]) as doc:
+            self.assertEqual([p.rect.width for p in doc], [60, 40] + [120, 80] * 3)
+            self.assertEqual(doc[2].get_pixmap().pixel(70, 50), (0, 0, 255))
+
+    def test_upside_down_scan(self):
+        reply = self.split(rotation=180, keep_cover=True)
+        with fitz.open(reply["result"]["outputs"]["document"]["path"]) as doc:
+            self.assertEqual(doc[1].get_pixmap().pixel(50, 50), (0, 0, 255))
+
+    def test_reject_edge(self):
+        self.assertIn("error", self.split(split_percent=100))
+
+
 class CompareTests(AdapterTestCase):
     def pdf(self, name, draw, size=(120, 90), rotation=0):
         path = os.path.join(self.tmp, name)
@@ -2884,6 +2962,97 @@ class ImagesToPdfTests(AdapterTestCase):
                 self.assertFalse(os.path.exists(os.path.join(self.tmp, "pictures.pdf")))
 
 
+class BlankPageTests(AdapterTestCase):
+    def cleaned(self, *draw, **settings):
+        """A PDF with one page per function, and the text and the list of what is left."""
+        path = os.path.join(self.tmp, "scan.pdf")
+        with fitz.open() as doc:
+            for number, paint in enumerate(draw, 1):
+                page = doc.new_page()
+                if paint:
+                    paint(page)
+            doc.set_toc([[1, f"Page {n}", n] for n in range(1, len(draw) + 1)])
+            doc.save(path)
+        reply = self.call({"method": "invoke", "params": {
+            "capability": "document.pdf.remove-blank-pages@1", "settings": settings,
+            "inputs": {"document": {"path": path}}, "output_dir": tempfile.mkdtemp(dir=self.tmp)}})[0]
+        if "error" in reply:
+            return reply["error"]["message"]
+        out = reply["result"]["outputs"]["document"]
+        with fitz.open(out["path"]) as doc:
+            self.assertEqual(len(doc), out["props"]["pages"])
+            self.toc = doc.get_toc()
+        return out["props"]["removed_pages"]
+
+    @staticmethod
+    def text(words="Chapter one", size=12, color=(0, 0, 0)):
+        return lambda page: page.insert_text((200, 400), words, fontsize=size, color=color)
+
+    @staticmethod
+    def scan(paper=235, specks=0, ghost=0, shadow=False):
+        """An empty sheet as a scanner sees it."""
+        def paint(page):
+            import random
+            chance = random.Random(3)
+            image = Image.new("L", (1240, 1754), paper)
+            draw = ImageDraw.Draw(image)
+            if ghost:
+                for y in range(200, 1500, 40):
+                    for x in range(150, 1050, 24):
+                        draw.rectangle((x, y, x + 14, y + 18), fill=paper - ghost)
+            if shadow:
+                draw.rectangle((0, 0, 24, 1754), fill=30)
+            for _ in range(specks):
+                x, y = chance.randrange(1238), chance.randrange(1752)
+                draw.rectangle((x, y, x + 1, y + 1), fill=40)
+            data = io.BytesIO()
+            image.save(data, "PNG")
+            page.insert_image(page.rect, stream=data.getvalue())
+        return paint
+
+    def test_empty_pages_go_and_written_ones_stay(self):
+        self.assertEqual(self.cleaned(self.text(), None, self.text("7", 9), None), [2, 4])
+        self.assertEqual([title for _, title, page in self.toc if page > 0], ["Page 1", "Page 3"])
+        self.assertEqual(self.cleaned(self.text(), self.text("Two")), [])
+
+    def test_scanned_paper_that_is_not_clean_is_still_empty(self):
+        sheets = {"gray": self.scan(200), "specks": self.scan(specks=40), "other side": self.scan(ghost=28),
+                  "shadow": self.scan(shadow=True)}
+        for name, sheet in sheets.items():
+            with self.subTest(sheet=name):
+                self.assertEqual(self.cleaned(self.text(), sheet), [2])
+
+    def test_faint_dark_and_thin_content_stays(self):
+        pages = {"line": lambda page: page.draw_line((100, 300), (400, 300), width=0.5),
+                 "gray words": self.text("a short remark in gray", 11, (0.5, 0.5, 0.5)),
+                 "white on yellow paper": lambda page: (page.draw_rect(page.rect, fill=(0.9, 0.85, 0.6)),
+                                                        self.text("signed on Monday")(page)),
+                 "black": lambda page: page.draw_rect(page.rect, fill=(0, 0, 0)),
+                 "note": lambda page: page.add_text_annot((300, 300), "check this")}
+        for name, paint in pages.items():
+            with self.subTest(page=name):
+                self.assertEqual(self.cleaned(self.text(), paint, None), [3])
+
+    def test_no_tolerance_keeps_every_mark(self):
+        def at(place, words, color=(0, 0, 0)):
+            return lambda page: page.insert_text(place, words, fontsize=11, color=color)
+        pages = {"footer": at((75, 833), "Page 2 of 9"), "pale words": at((40, 400), "a pale remark", (0.9, 0.9, 0.9)),
+                 "yellow words": at((40, 400), "a yellow remark", (1, 1, 0.8)), "corner": at((580, 10), "x"),
+                 "hairline": lambda page: page.draw_line((2, 2), (2, 60), width=0.1, color=(0.8, 0.8, 0.8)),
+                 "speck": self.scan(paper=255, specks=1), "black": lambda page: page.draw_rect(page.rect, fill=(0, 0, 0))}
+        for name, paint in pages.items():
+            with self.subTest(page=name):
+                self.assertEqual(self.cleaned(self.text(), paint, None, tolerance=0), [3])
+        self.assertEqual(self.cleaned(self.text(), None, self.scan(255), self.scan(200), tolerance=0), [2, 3, 4])
+
+    def test_tolerance_pairs_and_nothing_left(self):
+        number = self.text("12", 9)
+        self.assertEqual(self.cleaned(self.text("Many words " * 4), number), [])
+        self.assertEqual(self.cleaned(self.text("Many words " * 4), number, tolerance=0.05), [2])
+        words = self.text()
+        self.assertEqual(self.cleaned(words, None, None, None, None, words, None, keep_pairs=True), [3, 4, 7])
+        self.assertIn("every page is empty", self.cleaned(None, None))
+
 class CrossStitchTests(AdapterTestCase):
     def stitch(self, image, **settings):
         path = os.path.join(self.tmp, "picture.png")
@@ -2991,6 +3160,10 @@ class CrossStitchTests(AdapterTestCase):
         self.assertEqual([cross_stitch.skeins(n, 14, 2) for n in (1, 2282, 2284)], [1, 1, 2])
         self.assertEqual(len(set(cross_stitch.SIGNS)), len(cross_stitch.SIGNS))
         self.assertGreaterEqual(len(cross_stitch.SIGNS), 40)
+
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_table_of_contents import PdfTableOfContentsTests  # noqa: E402, F401
 
 
 class GrayscaleTests(AdapterTestCase):
