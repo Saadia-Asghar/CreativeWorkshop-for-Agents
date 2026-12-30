@@ -1,4 +1,4 @@
-<!-- Keep related changes together. Keep at most three PRs open at a time.
+<!-- Keep related changes together. On busy days, 5–10 focused PRs is a guideline.
 Include test results or a reproducible example. For recipes, show how to check the output.
 https://github.com/imagine-art/CreativeWorkshop-for-Agents/blob/main/CONTRIBUTING.md#pull-request-guidelines -->
 

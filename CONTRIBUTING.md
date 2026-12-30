@@ -8,10 +8,11 @@ exactly what to touch, and what to leave alone.
 
 ## Pull request guidelines
 
-Keep **at most three pull requests open at a time**. Start with the ones people need
-most, and open the next when one is merged or closed. We hold anything above three, and
-may merge tested changes from one person together, with their credit. Fixes for something
-we asked you about in a review don't count.
+On a busy day, **5–10 focused PRs** is plenty. This is a guideline, not a limit, and it is
+the same for everyone. Start with the ones people need most.
+
+We merge each PR on its own. If we ever ship yours inside a combined commit, GitHub shows
+it as closed. We label it `batch-merged` and it earns the same points as a separate merge.
 
 Keep related work in one PR. Include a test or a reproducible example. For a
 recipe, explain what it produces and show how to check the output. Maintainers

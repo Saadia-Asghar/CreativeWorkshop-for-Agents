@@ -4,10 +4,8 @@ The single org-wide scoring and labeling guide for all `imagine-art` repositorie
 
 ## Reviewing [focused contributions](../CONTRIBUTING.md#pull-request-guidelines)
 
-Review and test each PR. Hold anything above three open PRs per person, and ask which
-ones matter most. Changes from one person may be merged together once each is tested.
-Volume alone never triggers a `no-points` label. Ask contributors to keep related changes
-together. For spam or duplicates,
+Review, test and merge each PR on its own. Volume alone never triggers batching or a
+`no-points` label. Ask contributors to keep related changes together. For spam or duplicates,
 close the PR or apply `no-points` if already merged. For an artificially split
 change, credit the combined impact once and mark only the redundant parts
 `no-points`.
@@ -19,6 +17,7 @@ recipe normally merits `impact:small`. Follow the org guide for larger changes
 with implementation and regression tests.
 
 When grouping related contributions, link every source PR and preserve the
-original commits and human authorship. Verify credits after merging. If the
-original PRs already count on OSS Hub, mark the integration PR `no-points` to
-avoid awarding the same work twice.
+original commits and human authorship. Verify credits after merging. If GitHub shows
+an original PR as closed instead of merged, give it its own impact label and
+`batch-merged` so its author still earns the points. Mark the integration PR
+`no-points` to avoid awarding the same work twice.
