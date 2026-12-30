@@ -11,7 +11,7 @@ upstream:
   forms: [cli]
   also:
     - repo: https://github.com/itfoundry/Poppins
-      version: ExtraBold, caption font
+      version: ExtraBold and Medium, caption and title fonts
       license: OFL-1.1
 integration: cli
 
@@ -20,10 +20,13 @@ runtime:
   python: "3.12"
   requirements: requirements.txt
   network: none
-  files:       # the caption font (Latin and Devanagari); other scripts use a font from the computer
+  files:       # the caption and title fonts (Latin and Devanagari); other scripts use a font from the computer
     - path: Poppins-ExtraBold.ttf
       url: https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/poppins/Poppins-ExtraBold.ttf
       sha256: f2ab17c1a63a0ecc12c2461848fc8a469395e3cd2d641803e889c643d9f958e1
+    - path: Poppins-Medium.ttf
+      url: https://raw.githubusercontent.com/google/fonts/ba5b6e57f9ba58c967fbe54dafb5eaa12fcc77c9/ofl/poppins/Poppins-Medium.ttf
+      sha256: 90373e7d838d32468438fc3e152dca0bdb12edcab99ea639f158790b1ba1fd05
 entry: src/adapter.py
 fusable: false
 
@@ -87,6 +90,7 @@ bindings:
   - video.composite.before-after@1
   - video.composite.stack@1
   - video.composite.text-overlay@1
+  - video.composite.titles@1
   - video.effects.camera-move@1
   - video.effects.fade@1
   - video.effects.frame-screen@1

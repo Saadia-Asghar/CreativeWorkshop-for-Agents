@@ -1,7 +1,7 @@
 machine: opencv
 kind: provider
 implements: provider-protocol@1
-summary: Track faces with YuNet, pin artwork to moving surfaces, remove passers-by, add motion blur, render 3D shot previews, make action sequence photos and join generated continuations with OpenCV on the CPU.
+summary: Track faces with YuNet, pin artwork to moving surfaces, remove passers-by, add motion blur, redraw bad frames, render 3D shot previews, make action sequence photos and join generated continuations with OpenCV on the CPU.
 
 upstream:
   repo: https://github.com/opencv/opencv-python
@@ -13,6 +13,9 @@ upstream:
     - repo: https://github.com/ShiqiYu/libfacedetection
       version: YuNet 2023mar weights
       license: MIT
+    - repo: https://github.com/PyAV-Org/PyAV
+      version: "16.1.0"
+      license: BSD-3-Clause
 integration: library
 
 runtime:
@@ -46,6 +49,7 @@ bindings:
   - video.restore.color-drift@1
   - video.restore.texture-shimmer@1
   - video.timeline.join-continuation@1
+  - video.restore.repair-frames@1
 
 version: 0.8.0
 status: experimental

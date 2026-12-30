@@ -184,6 +184,22 @@ def remove_object(path, settings, out_dir):
                             "take a still with video.frames.thumbnail and read two corners of the box from it") from exc
 
 
+def repair_frames(path, settings, out_dir):
+    if os.path.dirname(__file__) not in sys.path:
+        sys.path.insert(0, os.path.dirname(__file__))
+    import repair
+    import surface
+    try:
+        return repair.repair(path, settings, out_dir)
+    except surface.DecodeError as exc:
+        raise ProviderError("input.unreadable", str(exc), "check the source video or export it again") from exc
+    except repair.Unsuitable as exc:
+        raise ProviderError("input.unsuitable", str(exc),
+                            "list fewer frames, raise 'max_gap', or clean the video up with video.restore.clean-up first") from exc
+    except ValueError as exc:
+        raise ProviderError("input.invalid", str(exc), "check 'find' and 'times', or trim the video") from exc
+
+
 def stitch_panorama(path, settings, out_dir, following):
     if os.path.dirname(__file__) not in sys.path:
         sys.path.insert(0, os.path.dirname(__file__))
@@ -391,6 +407,7 @@ HANDLERS = {"image.adjust.brighten-faces": ("image", brighten_faces),
             "video.restore.remove-object": ("video", remove_object),
             "video.restore.color-drift": ("video", correct_color_drift),
             "video.restore.texture-shimmer": ("video", reduce_texture_shimmer),
+            "video.restore.repair-frames": ("video", repair_frames),
             "video.timeline.join-continuation": ("video", join_continuation)}
 
 

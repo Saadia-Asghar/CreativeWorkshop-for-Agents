@@ -15,6 +15,7 @@ import soundfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # tools run isolated: name our own folder
 import declip  # noqa: E402
+import de_ess  # noqa: E402
 import dynamic_range  # noqa: E402
 import chords  # noqa: E402
 import fit_music  # noqa: E402
@@ -247,6 +248,7 @@ HANDLERS = {
     "audio.edit.fit-length": fit_music.fit,
     "audio.restore.declip": restore_declip,
     "audio.edit.loop": loop.make,
+    "audio.restore.de-ess": de_ess.soften,
     "audio.separate.melody-drums": separate_melody_drums,
 }
 RECORDINGS_HANDLERS = {"audio.mix.microphones": mix_mics.mix}

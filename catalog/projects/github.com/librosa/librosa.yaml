@@ -25,5 +25,6 @@ selected_for:
 - audio.restore.declip
 - audio.edit.loop
 - audio.mix.microphones
+- audio.restore.de-ess
 - video.audio.sync
 notes: 'audio: Standard permissive music-analysis library for tempo, beats, onsets, pitch tracking, musical key, fitting music to a length, mixing microphones and microphone synchronization.'
