@@ -91,6 +91,11 @@ def _even_frame(args):
     return args
 
 
+def _numbered(folder, name):
+    """A numbered-file pattern in a folder. FFmpeg would read a % in the folder's name as part of the numbering."""
+    return os.path.join(folder.replace("%", "%%"), name)
+
+
 def _run(args, cwd=None, *, even_frame=True):
     if even_frame and "libx264" in args:
         args = _even_frame(args)
@@ -3066,14 +3071,14 @@ def audio_edit_split(inp, s, out_dir):
     codec, lossy = _audio_codec(fmt, inp)
     stage = tempfile.mkdtemp(dir=out_dir)
     try:
-        pattern = os.path.join(stage, f"part_%04d.{fmt}")
+        pattern = _numbered(stage, f"part_%04d.{fmt}")
         args = ["-i", inp, "-vn", "-f", "segment", "-segment_time", f"{seg:.3f}", "-c:a", codec]
         if lossy:
             _encode_lossy(args, codec, "192k", pattern)
         elif fmt == "flac":
             # Cut straight to FLAC, every part keeps its place in the recording and has no length. Cut to WAV first.
             args[-1] = _probe(inp)["wav_codec"]
-            _run(args + [os.path.join(stage, "part_%04d.wav")])
+            _run(args + [_numbered(stage, "part_%04d.wav")])
             waves = sorted(name for name in os.listdir(stage) if name.endswith(".wav"))
             for at in range(0, len(waves), 50):  # many files a run, within the command line limit of Windows
                 batch = waves[at:at + 50]
@@ -3100,7 +3105,7 @@ def video_frames_extract(inp, s, out_dir):
     look = f"fps={fps}:eof_action=pass," + _sdr(info) + _square(info)
     stage = tempfile.mkdtemp(dir=out_dir)
     try:
-        pattern = os.path.join(stage, f"frame_%04d.{fmt}")
+        pattern = _numbered(stage, f"frame_%04d.{fmt}")
         _run(_picture(inp, info) + ["-vf", look.rstrip(","), "-frames:v", str(max_frames), pattern])
         out = os.path.join(out_dir, "frames.zip")
         files = _pack_zip(stage, out, {"fps": fps, "format": fmt})
@@ -3236,7 +3241,7 @@ def video_timeline_split(inp, s, out_dir):
     seg = max(0.5, float(s.get("segment_seconds", 1.0)))
     stage = tempfile.mkdtemp(dir=out_dir)
     try:
-        pattern = os.path.join(stage, "clip_%04d.mp4")
+        pattern = _numbered(stage, "clip_%04d.mp4")
         args = ["-i", inp, "-f", "segment", "-segment_time", f"{seg:.3f}", "-reset_timestamps", "1",
                 "-segment_time_delta", "0.001",  # rounding can put a cut just after its frame, which skips it
                 "-force_key_frames", f"expr:gte(t,n_forced*{seg:.3f})"]
@@ -3655,7 +3660,7 @@ def _reversed_picture(inp, info, folder):
     exact = ["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p"]
     look = f"{_sdr(info)}{_square(info)}fps={fps:g}:start_time=0,crop=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1"
     _run(["-i", inp, "-map", "0:V:0", "-vf", look, *exact, "-g", "1", "-f", "segment",
-          "-segment_time", f"{(frames - 0.5) / fps:.6f}", "-reset_timestamps", "1", os.path.join(folder, "a%05d.mkv")],
+          "-segment_time", f"{(frames - 0.5) / fps:.6f}", "-reset_timestamps", "1", _numbered(folder, "a%05d.mkv")],
          even_frame=False)
     pieces = sorted(name for name in os.listdir(folder) if re.fullmatch(r"a\d+\.mkv", name))
     for name in pieces:
@@ -3676,7 +3681,7 @@ def _reversed_sound(inp, length, folder):
     os.mkdir(audio)
     _run(["-i", inp, "-map", "0:a:0", "-af", f"{SOUND_FROM_START},apad,atrim=end={length:.6f}",
           "-c:a", "pcm_f32le", "-f", "segment", "-segment_time", str(REVERSE_AUDIO_SECONDS),
-          "-reset_timestamps", "1", os.path.join(audio, "%08d.wav"), *_picture_in_play()])
+          "-reset_timestamps", "1", _numbered(audio, "%08d.wav"), *_picture_in_play()])
     listing = os.path.join(audio, "reverse.txt")
     pieces = sorted(os.listdir(audio), reverse=True)
     with open(listing, "w", encoding="ascii") as index:
@@ -4619,7 +4624,7 @@ def video_frames_assemble(zip_path, s, out_dir):
                         _run(["-i", src, "-frames:v", "1", dst])
                     except RuntimeError:
                         raise ValueError(UNREADABLE.format(entry.filename)) from None
-        pattern = os.path.join(stage, f"frame_%06d{ext}")
+        pattern = _numbered(stage, f"frame_%06d{ext}")
         out = os.path.join(out_dir, "assembled.mp4")
         # The first frame sets the size. Frames of another shape are fitted inside it, not stretched.
         first = _probe(pattern % 1)
@@ -5083,7 +5088,7 @@ def video_frames_to_sprite_sheet(inp, s, out_dir):
 
     stage = tempfile.mkdtemp(dir=out_dir)
     try:
-        pattern = os.path.join(stage, "frame_%03d.png")
+        pattern = _numbered(stage, "frame_%03d.png")
         select = "+".join(f"eq(n,{index})" for index in indices)
         vf = (
             f"select='{select}',{_square(info)}{_sdr(info)}"
@@ -5111,7 +5116,7 @@ def video_frames_to_sprite_sheet(inp, s, out_dir):
             )
             _run([
                 "-framerate", "1",
-                "-i", os.path.join(sheet_dir, "tile_%03d.png"),
+                "-i", _numbered(sheet_dir, "tile_%03d.png"),
                 "-vf", f"format=rgba,{tile}",
                 "-frames:v", "1",
                 out_png,

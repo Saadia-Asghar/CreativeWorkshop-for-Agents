@@ -6226,5 +6226,27 @@ class BeforeAfterTests(VideoFixture):
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_time_slice import TimeSliceTests  # noqa: E402, F401
 
+class PercentInFolderNameTests(VideoFixture):
+    """FFmpeg reads %d and the like in a path as part of a numbering, also in the folder's name."""
+
+    def test_numbered_files_work_in_a_folder_with_a_percent_sign(self):
+        video = self.clip("a.mp4", "-f", "lavfi", "-i", "testsrc=s=64x64:d=3:r=10", "-pix_fmt", "yuv420p")
+        sound = self.clip("s.wav", "-f", "lavfi", "-i", "sine=d=3")
+        for name, run, source, settings in (
+                ("split audio", adapter.audio_edit_split, sound, {"segment_seconds": 1}),
+                ("extract frames", adapter.video_frames_extract, video, {"fps": 5}),
+                ("split video", adapter.video_timeline_split, video, {"segment_seconds": 1}),
+                ("reverse", adapter.video_timeline_reverse, video, {})):
+            out = tempfile.mkdtemp(prefix="100% done %d ", dir=os.path.dirname(video))
+            with self.subTest(name):
+                made = run(source, settings, out)
+                self.assertTrue(all(os.path.getsize(item["path"]) for item in made.values()))
+
+    def test_numbered_escapes_folder_percent_only(self):
+        path = adapter._numbered(os.path.join("/tmp", "100% done %d"), "frame_%04d.png")
+        self.assertEqual(path, os.path.join("/tmp", "100%% done %%d", "frame_%04d.png"))
+        self.assertEqual(path % 7, os.path.join("/tmp", "100% done %d", "frame_0007.png"))
+
+
 if __name__ == "__main__":
     unittest.main()
