@@ -16,6 +16,9 @@ ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, os.path.dirname(ADAPTER))
 import adapter  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_palettes import PaletteTests  # noqa: E402,F401
+
 
 class Adapter(unittest.TestCase):
     def setUp(self):

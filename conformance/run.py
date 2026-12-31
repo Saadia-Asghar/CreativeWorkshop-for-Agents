@@ -49,6 +49,7 @@ CAPABILITY_FIXTURES = {
     "design.diagram.from-text": os.path.join(ROOT, "conformance", "fixtures", "text", "diagram.txt"),
     "design.typeset.sheet-music": os.path.join(ROOT, "conformance", "fixtures", "text", "song.txt"),
     "document.generate.labels": os.path.join(ROOT, "conformance", "fixtures", "data", "addresses.csv"),
+    "image.background.signature": os.path.join(ROOT, "conformance", "fixtures", "image", "signature.jpg"),
     "design.code.qr-batch": os.path.join(ROOT, "conformance", "fixtures", "data", "forms.csv"),
     "video.composite.twin-takes": os.path.join(ROOT, "conformance", "fixtures", "video", "twin-first.mp4"),
     "video.transform.flatten-360": os.path.join(ROOT, "conformance", "fixtures", "video", "room-360.mp4"),
@@ -72,6 +73,7 @@ CAPABILITY_FIXTURES = {
     "document.scan.cleanup": os.path.join(ROOT, "conformance", "fixtures", "document", "scan.pdf"),
     "vector.convert.icon-font": os.path.join(ROOT, "conformance", "fixtures", "archive", "icons.zip"),
     "image.layers.to-psd": os.path.join(ROOT, "conformance", "fixtures", "layered", "character.ai"),
+    "audio.mix.match-room": os.path.join(ROOT, "conformance", "fixtures", "audio", "speech.flac"),
     "audio.edit.fit-length": os.path.join(ROOT, "conformance", "fixtures", "audio", "music.ogg"),
     "audio.edit.bleep": os.path.join(ROOT, "conformance", "fixtures", "audio", "speech.flac"),
     "audio.mix.microphones": os.path.join(ROOT, "conformance", "fixtures", "archive", "microphones.zip"),
@@ -124,6 +126,7 @@ EXTRA_FIXTURES = {      # when a second input needs more than any file of its ty
     "document.pdf.mail-merge": {"data": os.path.join(ROOT, "conformance", "fixtures", "data", "forms.csv")},
     "video.color.match-look": {"reference": FIXTURES["Video"]},
     "video.audio.match-mix": {"reference": FIXTURES["Video"]},
+    "audio.mix.match-room": {"reference": os.path.join(ROOT, "conformance", "fixtures", "audio", "speech.flac")},
     "video.audio.sync": {"audio": os.path.join(ROOT, "conformance", "fixtures", "audio", "speech.flac")},
     "video.timeline.multicam": {"audio": None, "edit": None},
     "video.timeline.export-edit": {

@@ -55,7 +55,7 @@ types:
   Palette:
     home: color
     interchange: [json]
-    extensions: [palette, gpl]
+    extensions: [palette, gpl, ase, aco, css]
   ColorProfile:
     home: color
     interchange: [icc]

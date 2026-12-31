@@ -22,6 +22,7 @@ selected_for:
 - audio.analyze.pitch
 - audio.analyze.tempo
 - audio.edit.fit-length
+- audio.mix.match-room
 - audio.restore.declip
 - audio.edit.loop
 - audio.mix.microphones

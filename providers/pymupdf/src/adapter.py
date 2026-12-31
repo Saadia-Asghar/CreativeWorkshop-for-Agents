@@ -424,9 +424,13 @@ def _has_attachments(doc):
             or any(a.type[0] == fitz.PDF_ANNOT_FILE_ATTACHMENT for page in doc for a in page.annots()))
 
 
+class PasswordProtected(ValueError):
+    """The PDF needs a password before its pages can be read."""
+
+
 def _require_unlocked(doc):
     if doc.needs_pass:
-        raise ValueError("this PDF is password-protected; run document.pdf.decrypt on it first")
+        raise PasswordProtected("this PDF is password-protected; run document.pdf.decrypt on it first")
 
 
 def pdf_redact(inp, s, out_dir):
@@ -2236,9 +2240,11 @@ def _print_images(page, min_dpi, issues):
         if not width or not height or not math.isfinite(width + height):
             issues.append({"code": "unknown_image_dpi", "image": number})
             continue
-        dpi = [round(72 * image["width"] / width, 2), round(72 * image["height"] / height, 2)]
+        dpi = [72 * image["width"] / width, 72 * image["height"] / height]
         if min(dpi) < min_dpi:
-            issues.append({"code": "low_image_dpi", "image": number, "dpi": dpi,
+            # Keep near-threshold failures distinguishable from a passing value.
+            shown = [v if v < min_dpi <= round(v, 2) else round(v, 2) for v in dpi]
+            issues.append({"code": "low_image_dpi", "image": number, "dpi": shown,
                            "pixels": [image["width"], image["height"]]})
     return len(images)
 
@@ -2280,6 +2286,117 @@ def pdf_preflight(inp, s, out_dir):
                        "props": {"pages": len(pages), "pages_with_issues": len(flagged)}}}
 
 
+
+def _mark_box(value, name, page_number):
+    """Read the PDF's own unrotated bottom-left coordinates, without silent box defaults."""
+    if mupdf.pdf_array_len(value) == 4:
+        coords = [mupdf.pdf_array_get(value, i) for i in range(4)]
+        if all(mupdf.pdf_is_number(c) for c in coords):
+            rect = fitz.Rect([mupdf.pdf_to_real(c) for c in coords]).normalize()
+            if not rect.is_empty and not rect.is_infinite and all(map(math.isfinite, rect)):
+                return rect
+    raise ValueError(f"page {page_number} has an invalid {name}")
+
+
+def _pdf_numbers(values):
+    # PDF numbers do not allow exponential notation. Keep the existing raw coordinates
+    # and enough fractional digits for millimetre-sized marks even with UserUnit.
+    return " ".join(f"{value:.10f}".rstrip("0").rstrip(".") or "0" for value in values)
+
+
+def _new_pdf_stream(doc, contents):
+    xref = doc.get_new_xref()
+    doc.update_object(xref, "<<>>")
+    doc.update_stream(xref, contents.encode("ascii"))
+    return xref
+
+
+def _mark_page(doc, page, length_mm, gap_mm):
+    number = page.number + 1
+    pdf = mupdf.pdf_document_from_fz_document(doc.this)
+    obj = mupdf.pdf_load_object(pdf, page.xref)
+
+    def box(name, fallback=None, inherited=False):
+        value = (mupdf.pdf_dict_get_inheritable(obj, mupdf.pdf_new_name(name))
+                 if inherited else mupdf.pdf_dict_gets(obj, name))
+        return _mark_box(value, name, number) if value.m_internal else fallback
+
+    media = box("MediaBox", inherited=True)
+    if media is None:
+        raise ValueError(f"page {number} has no MediaBox")
+    crop = box("CropBox", media, inherited=True)
+    trim, bleed = box("TrimBox", crop), box("BleedBox", crop)
+    if not (media.contains(crop) and crop.contains(bleed) and bleed.contains(trim)):
+        raise ValueError(f"page {number} needs valid TrimBox and BleedBox inside its visible CropBox. "
+                         "Export a PDF with the full artwork and bleed visible first")
+    unit = mupdf.pdf_dict_gets(obj, "UserUnit")
+    scale = mupdf.pdf_to_real(unit) if unit.m_internal and mupdf.pdf_is_number(unit) else 1
+    if unit.m_internal and (not mupdf.pdf_is_number(unit) or not math.isfinite(scale) or not 0 < scale <= 75000):
+        raise ValueError(f"page {number} has an invalid UserUnit")
+    length, gap, padding = (mm * 72 / (25.4 * scale) for mm in (length_mm, gap_mm, 0.5))
+    margin = length + gap + padding
+    expanded = fitz.Rect(crop.x0 - margin, crop.y0 - margin, crop.x1 + margin, crop.y1 + margin)
+    if not all(map(math.isfinite, expanded)) or not (
+            expanded.x0 < crop.x0 < crop.x1 < expanded.x1
+            and expanded.y0 < crop.y0 < crop.y1 < expanded.y1):
+        raise ValueError(f"page {number} cannot be enlarged safely")
+
+    # Annotations are outside the page content stream. Expanding the visible crop
+    # could expose previously clipped annotations, so reject those rather than moving them.
+    annots = mupdf.pdf_dict_gets(obj, "Annots")
+    for i in range(mupdf.pdf_array_len(annots)):
+        annotation = mupdf.pdf_array_get(annots, i)
+        rect = _mark_box(mupdf.pdf_dict_gets(annotation, "Rect"), "annotation rectangle", number)
+        if not crop.contains(rect):
+            raise ValueError(f"page {number} has an annotation outside its visible page. "
+                             "Move or remove it before adding print marks")
+
+    # All original content remains in its original coordinate system. Clip it to
+    # the old visible page so enlarging the crop cannot reveal off-page artwork.
+    # Balance its graphics state first, then add a separate clip and mark stream.
+    page.wrap_contents()
+    contents = page.get_contents()
+    prefix = _new_pdf_stream(doc, "q\n" + _pdf_numbers((crop.x0, crop.y0, crop.width, crop.height)) + " re W n\n")
+    lines = ["Q", "q", "0 0 0 1 K", _pdf_numbers((0.25 / scale,)) + " w", "0 J", "[] 0 d"]
+    for x in (trim.x0, trim.x1):
+        for start, end in ((crop.y0 - gap - length, crop.y0 - gap), (crop.y1 + gap, crop.y1 + gap + length)):
+            lines.append(f"{_pdf_numbers((x, start))} m {_pdf_numbers((x, end))} l")
+    for y in (trim.y0, trim.y1):
+        for start, end in ((crop.x0 - gap - length, crop.x0 - gap), (crop.x1 + gap, crop.x1 + gap + length)):
+            lines.append(f"{_pdf_numbers((start, y))} m {_pdf_numbers((end, y))} l")
+    lines += ["S", "Q", ""]
+    suffix = _new_pdf_stream(doc, "\n".join(lines))
+    doc.xref_set_key(page.xref, "Contents", "[" + " ".join(f"{xref} 0 R" for xref in [prefix, *contents, suffix]) + "]")
+
+    # Set the dictionary boxes directly; set_mediabox() would delete the other
+    # page boxes. Materialize the old effective trim/bleed defaults before
+    # enlarging the visible page, which would otherwise change their meaning.
+    for name, rect in (("MediaBox", media | expanded), ("CropBox", expanded),
+                       ("TrimBox", trim), ("BleedBox", bleed)):
+        doc.xref_set_key(page.xref, name, "[" + _pdf_numbers(rect) + "]")
+
+
+def pdf_print_marks(inp, s, out_dir):
+    length, gap = s.get("length_mm", 5), s.get("gap_mm", 2)
+    for name, value, minimum in (("length_mm", length, 1), ("gap_mm", gap, 0.5)):
+        if type(value) not in (int, float) or not minimum <= value <= 30:
+            raise ValueError(f"{name} must be a number from {minimum} to 30")
+    out = os.path.join(out_dir, "print-marks.pdf")
+    with fitz.open(inp) as doc:
+        _require_unlocked(doc)
+        if not doc.is_pdf or not len(doc):
+            raise ValueError("provide a PDF with at least one page")
+        if doc.metadata.get("encryption"):
+            raise ValueError("decrypt this PDF before adding print marks")
+        _check_form(doc)
+        for page in doc:
+            _mark_page(doc, page, length, gap)
+        pages = len(doc)
+        doc.save(out, deflate=True, garbage=3, no_new_id=True)
+    return {"document": {"path": out, "format": "pdf", "props": {"format": "pdf", "pages": pages,
+                                                               "marks": pages * 8, "bytes": os.path.getsize(out)}}}
+
+
 def image_to_cross_stitch(inp, s, out_dir):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # tools run isolated: name our own folder
     import cross_stitch
@@ -2310,6 +2427,7 @@ HANDLERS = {
     "document.pdf.compare": pdf_compare,
     "document.compare.text": pdf_compare_text,
     "document.pdf.preflight": pdf_preflight,
+    "document.pdf.print-marks": pdf_print_marks,
     "document.pdf.booklet": pdf_booklet,
     "document.pdf.trim-margins": pdf_trim_margins,
     "document.pdf.impose": pdf_impose,
@@ -2386,6 +2504,8 @@ def main():
                 fix = "use an unlocked PDF with 1 to 8 pages and no layers, and change the setting that the message names"
             elif capability == "image.convert.cross-stitch":
                 fix = "use an ordinary picture such as a PNG or JPEG, and change the setting that the message names"
+            elif isinstance(exc, PasswordProtected):
+                fix = "run document.pdf.decrypt with its password, then run this again on the unlocked copy"
             resp = _error(rid, "provider.failed", f"{type(exc).__name__}: {exc}", fix)
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()

@@ -31,6 +31,8 @@ FIRST = {
     "voiceover": "audio.generate.speech",
     "make video vertical": ("video.transform.reframe", "video.transform.reframe-smart", "video.social.vertical-reel"),
     "blur faces in a video": "video.effects.blur-faces",
+    "transparent signature from a photo": "image.background.signature",
+    "remove paper background from signature": "image.background.signature",
     "caption my video": ("video.subtitle.burn-in", "video.subtitle.add-track", "video.social.post-kit"),
     "generate subtitles from a video": "video.subtitle.generate",
     "remove background": "image.background.remove",

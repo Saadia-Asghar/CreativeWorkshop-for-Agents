@@ -1,10 +1,12 @@
 """scikit-image provider: speaks provider-protocol@1 for classical vision filters & metrics."""
 import io as memory
+import glob
 import json
 import math
 import os
 import re
 import sys
+import warnings
 
 import numpy as np
 import skimage
@@ -20,6 +22,29 @@ import low_light  # noqa: E402
 import screen_print  # noqa: E402
 import string_art  # noqa: E402
 import surface_maker  # noqa: E402
+
+
+
+def _find_picture_readers():
+    """skimage.io looks its readers up with glob and does not escape its own folder, so a [ in the path,
+    as in "Projects [old]", hides every one of them and no picture can be read. Look again, escaped."""
+    plugins = getattr(io, "manage_plugins", None)          # scikit-image 0.27 has no plugins to look for
+    if plugins is None or plugins.plugin_meta_data:
+        return
+    search = plugins.glob
+    plugins.glob = lambda pattern: glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.dirname(pattern))),
+                                                          "_plugins", os.path.basename(pattern)))
+    try:
+        plugins._scan_plugins()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", FutureWarning)  # the plugin calls are deprecated
+            plugins._available_plugins = plugins.find_available_plugins()
+            plugins.reset_plugins()                        # register the readers just found
+    finally:
+        plugins.glob = search
+
+
+_find_picture_readers()
 
 PROVIDER = "scikit-image"
 # Phones often store a photo sideways with an EXIF orientation tag; these turn it the way viewers show it.

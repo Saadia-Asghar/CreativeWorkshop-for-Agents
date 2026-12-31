@@ -91,6 +91,11 @@ def _even_frame(args):
     return args
 
 
+def _numbered(folder, name):
+    """A numbered-file pattern in a folder. FFmpeg would read a % in the folder's name as part of the numbering."""
+    return os.path.join(folder.replace("%", "%%"), name)
+
+
 def _run(args, cwd=None, *, even_frame=True):
     if even_frame and "libx264" in args:
         args = _even_frame(args)
@@ -1756,8 +1761,13 @@ def video_encode_compress(inp, s, out_dir):
     max_w = int(s.get("max_width", 0))
     out = os.path.join(out_dir, "video.mp4")
     args = ["-i", inp]
+    if max_w == 1:
+        raise Stop("video.width-too-small", "The output needs at least two pixels across",
+                   "Set max_width to 2 or more, or use 0 to keep the original size")
     if max_w > 0:
-        args += ["-vf", f"scale='min({max_w},iw)':-2:flags=lanczos"]
+        info = _probe(inp, exclude_cover_art=True)
+        if max(info["width"], _shown_width(info)) > max_w:
+            args += ["-vf", f"{_square(info)}scale='min({max_w},iw)':-2:flags=lanczos,setsar=1"]
     args += _video_encode_args("mp4", crf=crf, preset=preset) + _keep_tracks(inp) + [out]
     _run(args)
     return {"video": _video_out(out, "mp4")}
@@ -1993,6 +2003,25 @@ _CAPTION_COMMANDS = {
     ".vtt": r"</?[a-z][^<>]*>|<[\d:.]+>", ".ass": _ASS_COMMANDS, ".ssa": _ASS_COMMANDS}
 
 
+def _without_drawings(text):
+    """ASS text without its vector drawings, which other subtitle formats would show as letters and numbers."""
+    def line(found):
+        parts, drawing, shown = re.split(r"(\{[^{}]*\})", found[2]), False, []
+        for part in parts:
+            if part.startswith("{"):
+                for scale in re.findall(r"\\p(\d+)", part):        # \p1 starts a drawing and \p0 ends it
+                    drawing = int(scale) > 0
+                shown.append(part)
+            elif not drawing:
+                shown.append(part)
+        kept = "".join(shown)
+        if kept != found[2] and not re.sub(r"\{[^{}]*\}|\\[Nnh]|\s", "", kept):
+            return ""                   # the line was nothing but a drawing
+        return found[1] + kept + found[3]
+
+    return re.sub(r"(?m)^(Dialogue:(?:[^,\n]*,){9})([^\n]*)(\n?)", line, text)
+
+
 def _free_characters(text):
     """Private characters that this text does not use itself, to stand for the ones FFmpeg would act on."""
     start = next(start for start in range(0x10FF00, 0x100000, -6) if not re.search(f"[{chr(start)}-{chr(start + 5)}]", text))
@@ -2043,6 +2072,8 @@ def video_subtitle_convert(inp, s, out_dir):
         source, ext, shields = inp, os.path.splitext(inp)[1].lower(), {}
         if ext in _CAPTION_COMMANDS:
             text, source = _read_subtitles(inp), os.path.join(stage, f"subtitles{ext}")
+            if ext in (".ass", ".ssa") and fmt != "ass":
+                text = _without_drawings(text)
             shields = _free_characters(text)
             with open(source, "w", encoding="utf-8", newline="\n") as f:
                 f.write(_shield_captions(text, ext, shields))
@@ -2780,14 +2811,14 @@ def _trim_limits(start, end, rest):
 
 
 def video_transform_crop(inp, s, out_dir):
-    info = _probe(inp)
-    w = _even(min(int(s.get("width", 120)), info["width"] or int(s.get("width", 120))))
+    info = _probe(inp, exclude_cover_art=True)
+    w = _even(min(int(s.get("width", 120)), _shown_width(info) or int(s.get("width", 120))))
     h = _even(min(int(s.get("height", 90)), info["height"] or int(s.get("height", 90))))
     x, y = int(s.get("x", -1)), int(s.get("y", -1))
     x_expr = "(iw-ow)/2" if x < 0 else str(x)
     y_expr = "(ih-oh)/2" if y < 0 else str(y)
     out = os.path.join(out_dir, "video.mp4")
-    _run(["-i", inp, "-vf", f"crop={w}:{h}:{x_expr}:{y_expr}:exact=1"] + _video_encode_args() + _keep_tracks(inp) + [out])
+    _run(["-i", inp, "-vf", f"{_square(info)}crop={w}:{h}:{x_expr}:{y_expr}:exact=1"] + _video_encode_args() + _keep_tracks(inp) + [out])
     return {"video": _video_out(out, "mp4")}
 
 
@@ -2901,6 +2932,7 @@ def video_transform_scale(inp, s, out_dir):
     w = int(s.get("width", 120))
     h = int(s.get("height", 0))
     factor = float(s.get("factor", 0))
+    info = _probe(inp, exclude_cover_art=True)
     if w > 0 and h > 0:
         expr = f"{_even(w)}:{_even(h)}"
     elif w > 0:
@@ -2908,12 +2940,12 @@ def video_transform_scale(inp, s, out_dir):
     elif h > 0:
         expr = f"-2:{_even(h)}"
     elif factor > 0:
-        info = _probe(inp)
-        expr = f"{_even((info['width'] or 160) * factor)}:{_even((info['height'] or 120) * factor)}"
+        expr = f"{_even((_shown_width(info) or 160) * factor)}:{_even((info['height'] or 120) * factor)}"
     else:
         raise ValueError("provide width, height, or factor")
     out = os.path.join(out_dir, "video.mp4")
-    _run(["-i", inp, "-vf", f"scale={expr}:flags=lanczos"] + _video_encode_args() + _keep_tracks(inp) + [out])
+    # Without setsar, FFmpeg keeps the old shape through the shape of the pixels: 300x300 would play as 533x300.
+    _run(["-i", inp, "-vf", f"{_square(info)}scale={expr}:flags=lanczos,setsar=1"] + _video_encode_args() + _keep_tracks(inp) + [out])
     return {"video": _video_out(out, "mp4")}
 
 
@@ -3066,14 +3098,14 @@ def audio_edit_split(inp, s, out_dir):
     codec, lossy = _audio_codec(fmt, inp)
     stage = tempfile.mkdtemp(dir=out_dir)
     try:
-        pattern = os.path.join(stage, f"part_%04d.{fmt}")
+        pattern = _numbered(stage, f"part_%04d.{fmt}")
         args = ["-i", inp, "-vn", "-f", "segment", "-segment_time", f"{seg:.3f}", "-c:a", codec]
         if lossy:
             _encode_lossy(args, codec, "192k", pattern)
         elif fmt == "flac":
             # Cut straight to FLAC, every part keeps its place in the recording and has no length. Cut to WAV first.
             args[-1] = _probe(inp)["wav_codec"]
-            _run(args + [os.path.join(stage, "part_%04d.wav")])
+            _run(args + [_numbered(stage, "part_%04d.wav")])
             waves = sorted(name for name in os.listdir(stage) if name.endswith(".wav"))
             for at in range(0, len(waves), 50):  # many files a run, within the command line limit of Windows
                 batch = waves[at:at + 50]
@@ -3100,7 +3132,7 @@ def video_frames_extract(inp, s, out_dir):
     look = f"fps={fps}:eof_action=pass," + _sdr(info) + _square(info)
     stage = tempfile.mkdtemp(dir=out_dir)
     try:
-        pattern = os.path.join(stage, f"frame_%04d.{fmt}")
+        pattern = _numbered(stage, f"frame_%04d.{fmt}")
         _run(_picture(inp, info) + ["-vf", look.rstrip(","), "-frames:v", str(max_frames), pattern])
         out = os.path.join(out_dir, "frames.zip")
         files = _pack_zip(stage, out, {"fps": fps, "format": fmt})
@@ -3236,7 +3268,7 @@ def video_timeline_split(inp, s, out_dir):
     seg = max(0.5, float(s.get("segment_seconds", 1.0)))
     stage = tempfile.mkdtemp(dir=out_dir)
     try:
-        pattern = os.path.join(stage, "clip_%04d.mp4")
+        pattern = _numbered(stage, "clip_%04d.mp4")
         args = ["-i", inp, "-f", "segment", "-segment_time", f"{seg:.3f}", "-reset_timestamps", "1",
                 "-segment_time_delta", "0.001",  # rounding can put a cut just after its frame, which skips it
                 "-force_key_frames", f"expr:gte(t,n_forced*{seg:.3f})"]
@@ -3655,7 +3687,7 @@ def _reversed_picture(inp, info, folder):
     exact = ["-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p"]
     look = f"{_sdr(info)}{_square(info)}fps={fps:g}:start_time=0,crop=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1"
     _run(["-i", inp, "-map", "0:V:0", "-vf", look, *exact, "-g", "1", "-f", "segment",
-          "-segment_time", f"{(frames - 0.5) / fps:.6f}", "-reset_timestamps", "1", os.path.join(folder, "a%05d.mkv")],
+          "-segment_time", f"{(frames - 0.5) / fps:.6f}", "-reset_timestamps", "1", _numbered(folder, "a%05d.mkv")],
          even_frame=False)
     pieces = sorted(name for name in os.listdir(folder) if re.fullmatch(r"a\d+\.mkv", name))
     for name in pieces:
@@ -3676,7 +3708,7 @@ def _reversed_sound(inp, length, folder):
     os.mkdir(audio)
     _run(["-i", inp, "-map", "0:a:0", "-af", f"{SOUND_FROM_START},apad,atrim=end={length:.6f}",
           "-c:a", "pcm_f32le", "-f", "segment", "-segment_time", str(REVERSE_AUDIO_SECONDS),
-          "-reset_timestamps", "1", os.path.join(audio, "%08d.wav"), *_picture_in_play()])
+          "-reset_timestamps", "1", _numbered(audio, "%08d.wav"), *_picture_in_play()])
     listing = os.path.join(audio, "reverse.txt")
     pieces = sorted(os.listdir(audio), reverse=True)
     with open(listing, "w", encoding="ascii") as index:
@@ -4619,7 +4651,7 @@ def video_frames_assemble(zip_path, s, out_dir):
                         _run(["-i", src, "-frames:v", "1", dst])
                     except RuntimeError:
                         raise ValueError(UNREADABLE.format(entry.filename)) from None
-        pattern = os.path.join(stage, f"frame_%06d{ext}")
+        pattern = _numbered(stage, f"frame_%06d{ext}")
         out = os.path.join(out_dir, "assembled.mp4")
         # The first frame sets the size. Frames of another shape are fitted inside it, not stretched.
         first = _probe(pattern % 1)
@@ -5083,7 +5115,7 @@ def video_frames_to_sprite_sheet(inp, s, out_dir):
 
     stage = tempfile.mkdtemp(dir=out_dir)
     try:
-        pattern = os.path.join(stage, "frame_%03d.png")
+        pattern = _numbered(stage, "frame_%03d.png")
         select = "+".join(f"eq(n,{index})" for index in indices)
         vf = (
             f"select='{select}',{_square(info)}{_sdr(info)}"
@@ -5111,7 +5143,7 @@ def video_frames_to_sprite_sheet(inp, s, out_dir):
             )
             _run([
                 "-framerate", "1",
-                "-i", os.path.join(sheet_dir, "tile_%03d.png"),
+                "-i", _numbered(sheet_dir, "tile_%03d.png"),
                 "-vf", f"format=rgba,{tile}",
                 "-frames:v", "1",
                 out_png,
