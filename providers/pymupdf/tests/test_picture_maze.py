@@ -138,6 +138,14 @@ class PictureMazeTests(unittest.TestCase):
         see_through.paste((0, 0, 0, 0), (100, 100, 200, 200))
         self.assertEqual(len(self.check(self.make(see_through))), 800)
 
+    def test_a_small_transparent_hole_is_not_the_subject(self):
+        for side in (60, 80):
+            picture = Image.new("RGBA", (300, 300), "red")
+            edge = (300 - side) // 2
+            picture.paste((0, 0, 0, 0), (edge, edge, edge + side, edge + side))
+            for holes in (False, True):
+                self.assertEqual(len(self.check(self.make(picture, holes=holes))), 900 - (side // 10) ** 2)
+
     def test_a_picture_without_a_plain_background_is_filled(self):
         chance = random.Random(4)
         photo = Image.new("RGB", (200, 120))

@@ -128,6 +128,11 @@ def _shape(picture, s):
     if str(s.get("shape", "auto")) == "auto":
         # The round corners of a screenshot are see-through too, but they are not what it shows.
         found = _outside(white, bool(s.get("holes", False))) if left_out < 0.05 else None
+        if found is not None and left_out:
+            # A transparent cutout looks white on paper and can be mistaken for the subject.
+            found.paste(0, mask=ImageOps.invert(see_through))
+            if not found.getbbox():
+                found = None
         if found is None and left_out:
             found = see_through
         if found is None:
