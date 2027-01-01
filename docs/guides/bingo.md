@@ -4,6 +4,9 @@
 
 Write one word or short phrase on each line, as in [animals.txt](bingo/animals.txt).
 A first line such as `# Animals` is the title.
+List markers such as `1.`, `2)` and `-` are removed. To keep a number as part
+of a phrase, put double quotes around the entire line. For example,
+`"1. Advent"` and `"2. Advent"` give the caller two different phrases.
 
 ```sh
 bin/cw run document.generate.bingo animals.txt -o cards.pdf

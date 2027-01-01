@@ -134,6 +134,12 @@ class BingoTests(unittest.TestCase):
         hebrew = [f"שלום{number}" for number in range(30)]
         self.assertEqual(re.findall(r'weight: "bold", "(.)"\)', self.pages(hebrew, title="בינגו", cards=1)[2]), list("בינגו"))
 
+    def test_quoted_ordinals_stay_on_the_caller_sheet(self):
+        labels = [f"{n}. Advent" for n in range(1, 5)]
+        _, order, _, props = self.pages([f'"{label}"' for label in labels] + WORDS, cards=4)
+        self.assertCountEqual(order, labels + WORDS)
+        self.assertEqual(props["words"], len(labels) + len(WORDS))
+
     def test_reading_lists(self):
         title, words, notes = bingo.read('\ufeff# Food\r\nRice \r\n\r\nrice\r\n"Fish, fried",\r\nTea,,\r\n,,\r\n#1 cake\r\n"say ""hi"""\r\n   green   tea\r\n')
         self.assertEqual((title, words, notes), ("Food", ["Rice", "Fish, fried", "Tea", "#1 cake", 'say "hi"', "green tea"], ["1 repeated line was left out"]))
